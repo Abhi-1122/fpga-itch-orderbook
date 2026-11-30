@@ -1,0 +1,10 @@
+CPU expected output: 5914276 ops in 1191.6 ms
+CPU: TSC 2.400 GHz
+RefBook        7.8 Mops/s   128.5 ns/op | latency ns: p50  137.5  p99   238.3  p99.9   293.3  p99.99  14001.0  max 2657993.3
+FastBook      23.0 Mops/s    43.5 ns/op | latency ns: p50   55.8  p99   121.7  p99.9   223.3  p99.99    418.3  max   39526.9
+FPGA rep 0: 25.961 ms, 0 mismatches, 0 sides flagged
+FPGA rep 1: 25.916 ms, 0 mismatches, 0 sides flagged
+FPGA rep 2: 25.944 ms, 0 mismatches, 0 sides flagged
+FPGA rep 3: 25.917 ms, 0 mismatches, 0 sides flagged
+FPGA rep 4: 25.940 ms, 0 mismatches, 0 sides flagged
+RESULT: PASS ops=5914276 reps=5 mismatches=0 fpga=25.940 ms (228.0 Mops/s) cpu_fast=23.0 Mops/s cpu_ref=7.8 Mops/s pcie_rt_p50=54.2 us overflows=0
