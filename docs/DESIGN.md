@@ -40,15 +40,17 @@ the chosen symbols. It keeps no book state; all book logic runs on the FPGA.
 ## 3. The stages
 
 ### orders: two-choice hash table (URAM)
-- Two tables × 32,768 buckets × 4 ways. A bucket is 4 × 96-bit entries, read as one
+- Two tables × 65,536 buckets × 4 ways (524,288 orders). A bucket is 4 × 96-bit entries, read as one
   384-bit word in one cycle. Entry: ref, side, in-window bit, "better" bit, ladder index,
   remaining shares. An entry is live while `shares != 0`.
 - Each ref has a bucket in each table, picked by two **multiplicative hashes**
   (`(ref × odd constant) mod 2^48`, top 15 bits). A lookup reads both buckets and checks
   all 8 ways in parallel. An add goes to the bucket with fewer live orders.
-- **Why two choices:** measured on a full day of real ITCH (`tools/hash_study.cpp`), one 4-way
-  table at 34% load overflows 24,647 times; two-choice at the same load overflows 0 times.
-  Overflows are counted (`stats[0]`), never silent.
+- **Why two choices, and why this size:** measured on the full NASDAQ day
+  (`tools/hash_study.cpp`, peak 165,333 live orders), one 4-way table overflows 2.8 million
+  times; two-choice with 2 × 32K buckets (63% peak load) still overflows 34,704 times; two-choice
+  with 2 × 64K buckets (32% peak load) overflows 0 times. Overflows are counted (`stats[0]`),
+  never silent.
 - **Why multiplicative hashes:** XOR folds have no multiplier latency, but on NASDAQ refs they
   overflowed 2,160 times at 26% load. The refs have structure that XOR does not break up.
 - **Divide by 100 without a divider:** `(price − base) / 100` gave HLS a 36-cycle sequential
@@ -63,7 +65,7 @@ the chosen symbols. It keeps no book state; all book logic runs on the FPGA.
 - **Two levels per 64-bit word.** A URAM is 4K × 72 bits. One 32-bit level per entry wastes
   over half of each URAM: the ladder and its shadow copy took 256 URAMs each, and the first
   bitstream link failed placement at 608 URAMs against 544 in the U50's user region. Packed in
-  pairs they take 128 each (352 total). The stage reads the pair, updates one half, and sends
+  pairs they take 128 each (448 total with the 2 × 64K-bucket order table). The stage reads the pair, updates one half, and sends
   the whole new pair downstream, so the shadow copy is still a plain write.
 
 ### l0_update, l1_update, best_read: finding the best level in O(1)
@@ -136,9 +138,14 @@ the true best, the window cannot show it.
 So each side counts its live out-of-window orders in two classes: **better** (a bid above the
 window, an ask below it, or off-tick) and **worse**. A side gets the **fallback flag**
 (bit 31 of its price) when a better one exists, or when the window side is empty and a worse
-one exists. A flagged side is served by the host's software book. On the NASDAQ pre-market
-data exactly the 6,988 sides that would have been wrong were flagged (0.19%), and 0 were on
-the BX full day.
+one exists. A flagged side is served by the host's software book. On the full NASDAQ day
+7,048 of 92.9 million sides were flagged (0.0076%), none of them between 9:30 and 16:00: they
+are pre-market and after-hours sides whose only quote is a far-away stub. On the BX day, 0.
+
+Windows start at $1.00 or above. Sub-penny prices are only legal below $1 (SEC Rule 612), so no
+off-tick price can land inside a window, and $0.0001 stub bids fall below it as "worse". With
+windows allowed to start at $0, those stubs sat inside the window off-tick, counted as
+"better", and flagged one side of a dozen low-priced symbols all day (7.9% of all sides).
 
 Verification, at every level:
 
