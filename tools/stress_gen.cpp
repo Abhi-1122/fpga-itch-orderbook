@@ -9,9 +9,9 @@
 //   * a few hot price levels, including both sides of L0-word boundaries (63/64, 127/128)
 //   * ops on the same order back to back (add -> exec -> cancel -> replace -> delete)
 //   * the best level is emptied over and over, so the best moves to another level
-// Out-of-window and off-tick orders are placed where they can never be the true best
-// (a permanent anchor order sits inside the window on each side), so the expected
-// result is exactly RefBook's.
+// Out-of-window and off-tick orders exercise the fallback flags: most are on the "worse"
+// side of the window (a permanent anchor order inside the window keeps them from being the
+// best), a few are "better" and force the flag while they live.
 #include "../common/ops.h"
 #include <cstdio>
 #include <cstdlib>
@@ -98,9 +98,11 @@ int main(int argc, char **argv) {
             emit(make_op(OP_CANCEL, s, 0, r, 0, 1 + R(50)));
             if (R(2)) replace(i, s);
             if (R(2)) { emit(make_op(OP_DELETE, s, 0, live[i].ref, 0, 0)); drop(i); }
-        } else if (k < 45) {                         // out-of-window / off-tick: never the best
-            uint32_t px = side ? (R(2) ? base[s] + L * TICK + R(10) * TICK : base[s] + (L - 5) * TICK + 50)
-                               : (R(2) && base[s] > 10 * TICK ? base[s] - (1 + R(5)) * TICK : base[s] + 50);
+        } else if (k < 45) {                         // out of window: mostly "worse", a few "better"
+            uint32_t px;
+            if (R(8)) px = side ? base[s] + (L + R(10)) * TICK : base[s] - (1 + R(5)) * TICK;
+            else if (R(2)) px = side ? base[s] + (L - 5) * TICK + 50 : base[s] + 50;   // off-tick
+            else px = side ? base[s] - (1 + R(5)) * TICK : base[s] + (L + R(10)) * TICK;   // beyond the far end
             add(s, side, px);
         } else if (k < 50) {                         // unknown ref
             emit(make_op(OP_EXEC, s, 0, (1ull << 45) + R(1000), 0, 10));   // never issued as a real ref

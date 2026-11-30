@@ -18,8 +18,6 @@
 // writing the new value back is as shallow as possible (it must fit in ONE clock cycle).
 #include "ob.h"
 
-// Op types (must match common/ops.h)
-enum { OP_NOP = 0, OP_ADD = 1, OP_EXEC = 2, OP_CANCEL = 3, OP_DELETE = 4, OP_REPL_DEL = 5, OP_REPL_ADD = 6 };
 
 // ── Forwarding history ────────────────────────────────────────────────────────
 // fwd(): newest history entry with address a, else the memory value. The select signals
@@ -94,11 +92,13 @@ static void store_beats(hls::stream<ap_uint<512>> &in, int n, ap_uint<512> *tobs
 // all 8 ways; an add goes into whichever bucket has fewer live orders. Measured on a full
 // day of real ITCH, one 4-way table at 34% load overflows ~25,000 times; two-choice at the
 // same load overflows 0 times (an overflow is counted in stats[0], never silent).
-// Entry (96 bits): [47:0] ref, [48] side, [49] in window, [63:50] ladder idx, [95:64] shares.
+// Entry (96 bits): [47:0] ref, [48] side, [49] in window, [50] better (if outside),
+//                  [63:51] ladder idx, [95:64] shares.
 // An entry is live while shares != 0 (no separate valid bit).
 // All 8 ways are updated in parallel and the right one is picked at the end, so the
 // one-cycle loop is: forward -> compare/subtract per way -> select.
 typedef ap_uint<4 * 96> bucket_t;
+static_assert(LVL_BITS <= 13, "entry idx field is 13 bits");
 
 static ap_uint<NB_BITS> hash(ap_uint<48> ref, ap_uint<48> k) {
 #pragma HLS INLINE
@@ -159,8 +159,11 @@ static void orders(hls::stream<ap_uint<128>> &in, const ap_uint<32> *bases, ap_u
         bool inwin = price >= b0 && off % TICK == 0 && tick < L;
         idx_t idx = aside ? (idx_t)(L - 1 - tick) : (idx_t)tick;
         ap_uint<NB_BITS> a1 = hash(ref, HK1), a2 = hash(ref, HK2);
+        // Out of window: "worse" = a bid below / an ask above the window (can only be the best
+        // when the window side is empty); anything else outside is "better" (see stage 4).
+        bool worse = aside ? price > b0 + (L - 1) * TICK : price < b0;
         ap_uint<96> ne = 0;                    // the entry an add would insert
-        ne(47, 0) = ref; ne[48] = aside; ne[49] = inwin; ne(63, 50) = idx; ne(95, 64) = shares;
+        ne(47, 0) = ref; ne[48] = aside; ne[49] = inwin; ne[50] = !worse; ne(63, 51) = idx; ne(95, 64) = shares;
 
         // Read both buckets; a newer in-flight write to a bucket wins over the RAM.
         bucket_t b1 = fwd<NB_BITS, 4 * 96>(h1_a, h1_d, h1_v, a1, t1[a1]);
@@ -229,10 +232,13 @@ static void orders(hls::stream<ap_uint<128>> &in, const ap_uint<32> *bases, ap_u
 
         Delta d;
         d.bk = (sym, do_rem ? (ap_uint<1>)he[48] : (is_add ? aside : side));
-        d.idx = do_rem ? (idx_t)he(63, 50) : idx;
+        d.idx = do_rem ? (idx_t)he(63, 51) : idx;
         d.dq = do_add ? (ap_int<33>)shares : (ap_int<33>)(-(ap_int<33>)q);
         d.lv = do_add ? inwin : (do_rem && he[49]);
         d.base = b0;
+        bool gone = do_rem && !he[49] && q == (ap_uint<32>)he(95, 64);   // out-of-window order removed
+        d.od = (do_add && !inwin) ? 1 : gone ? -1 : 0;
+        d.ob = do_add ? !worse : (bool)he[50];
         out.write(d);
     }
     if (!clear) { stats[0] = n_over; stats[1] = n_outwin; stats[2] = n_unknown; }
@@ -264,7 +270,7 @@ static void ladder(hls::stream<Delta> &in, int n, int clear, hls::stream<Level> 
         ap_uint<32> nq = d.lv ? (ap_uint<32>)(q + d.dq) : q;
         if (d.lv) qty[a] = nq;
         push<SYM_BITS + 1 + LVL_BITS, 32>(hq_a, hq_d, hq_v, a, nq, d.lv);
-        Level v; v.bk = d.bk; v.idx = d.idx; v.q = nq; v.lv = d.lv; v.base = d.base;
+        Level v; v.bk = d.bk; v.idx = d.idx; v.q = nq; v.lv = d.lv; v.base = d.base; v.od = d.od; v.ob = d.ob;
         out.write(v);
     }
 }
@@ -295,7 +301,8 @@ static void l0_update(hls::stream<Level> &in, int n, int clear, hls::stream<Word
         ap_uint<64> nw = !v.lv ? w : v.q != 0 ? (ap_uint<64>)(w | bit) : (ap_uint<64>)(w & ~bit);
         if (v.lv) l0[wa] = nw;
         push<SYM_BITS + 1 + LVL_BITS - 6, 64>(h_a, h_d, h_v, wa, nw, v.lv);
-        Word r; r.bk = v.bk; r.idx = v.idx; r.q = v.q; r.lv = v.lv; r.base = v.base; r.w = nw;
+        Word r; r.bk = v.bk; r.idx = v.idx; r.q = v.q; r.lv = v.lv; r.base = v.base; r.od = v.od; r.ob = v.ob;
+        r.w = nw;
         out.write(r);
     }
 }
@@ -303,9 +310,14 @@ static void l0_update(hls::stream<Level> &in, int n, int clear, hls::stream<Word
 // ── Stage 4: L1 bitmap (one bit per L0 word: any level non-empty?) + best word ─
 // Best level = highest set bit (asks are mirrored), found with count-leading-zeros:
 // first on L1 to pick the word, then (stage 5) on that word.
+// The L1 entry also counts this side's live out-of-window orders, better and worse. The
+// side needs the software fallback if a better one exists, or if the window side is empty
+// and a worse one exists: exactly the cases where the true best may be outside the window.
+typedef ap_uint<W + 32> l1_t;                          // {n_worse:16, n_better:16, bitmap:W}
+
 static void l1_update(hls::stream<Word> &in, int n, int clear, hls::stream<Top> &out) {
-    static ap_uint<W> l1[NSYM * 2];
-    static book_t h_a[FW]; static ap_uint<W> h_d[FW]; static bool h_v[FW];
+    static l1_t l1[NSYM * 2];
+    static book_t h_a[FW]; static l1_t h_d[FW]; static bool h_v[FW];
 #pragma HLS ARRAY_PARTITION variable=h_a type=complete
 #pragma HLS ARRAY_PARTITION variable=h_d type=complete
 #pragma HLS ARRAY_PARTITION variable=h_v type=complete
@@ -314,7 +326,7 @@ static void l1_update(hls::stream<Word> &in, int n, int clear, hls::stream<Top> 
 #pragma HLS PIPELINE II=1
             l1[i] = 0;
         }
-        hist_clear<SYM_BITS + 1, W>(h_v);
+        hist_clear<SYM_BITS + 1, W + 32>(h_v);
     }
     for (int i = 0; i < n; i++) {
 #pragma HLS PIPELINE II=1 style=frp
@@ -322,13 +334,19 @@ static void l1_update(hls::stream<Word> &in, int n, int clear, hls::stream<Top> 
         Word v = in.read();
         ap_uint<W> bit = ap_uint<W>(1) << v.idx(LVL_BITS - 1, 6);
         bool nonempty = v.w != 0;
-        ap_uint<W> t = fwd<SYM_BITS + 1, W>(h_a, h_d, h_v, v.bk, l1[v.bk]);
-        ap_uint<W> nt = !v.lv ? t : nonempty ? (ap_uint<W>)(t | bit) : (ap_uint<W>)(t & ~bit);
-        if (v.lv) l1[v.bk] = nt;
-        push<SYM_BITS + 1, W>(h_a, h_d, h_v, v.bk, nt, v.lv);
+        bool wr = v.lv || v.od != 0;
+        l1_t e = fwd<SYM_BITS + 1, W + 32>(h_a, h_d, h_v, v.bk, l1[v.bk]);
+        ap_uint<W> t = e(W - 1, 0);
+        ap_uint<16> nb = e(W + 15, W), nw = e(W + 31, W + 16);
+        if (v.lv) t = nonempty ? (ap_uint<W>)(t | bit) : (ap_uint<W>)(t & ~bit);
+        if (v.ob) nb += v.od; else nw += v.od;
+        l1_t ne = (nw, nb, t);
+        if (wr) l1[v.bk] = ne;
+        push<SYM_BITS + 1, W + 32>(h_a, h_d, h_v, v.bk, ne, wr);
         Top r; r.bk = v.bk; r.idx = v.idx; r.q = v.q; r.lv = v.lv; r.base = v.base; r.w = v.w;
-        r.any = nt != 0;
-        r.wb = W - 1 - nt.countLeadingZeros();
+        r.any = t != 0;
+        r.wb = W - 1 - t.countLeadingZeros();
+        r.flag = nb != 0 || (t == 0 && nw != 0);
         out.write(r);
     }
 }
@@ -359,7 +377,7 @@ static void best_read(hls::stream<Top> &in, int n, int clear, hls::stream<Best> 
         push<SYM_BITS + 1 + LVL_BITS - 6, 64>(h_a, h_d, h_v, wa, v.w, v.lv);   // own write included below
         waddr_t ra = (v.bk, v.wb);
         ap_uint<64> bw = fwd<SYM_BITS + 1 + LVL_BITS - 6, 64>(h_a, h_d, h_v, ra, l0b[ra]);
-        Best r; r.bk = v.bk; r.idx = v.idx; r.q = v.q; r.lv = v.lv; r.base = v.base; r.any = v.any;
+        Best r; r.bk = v.bk; r.idx = v.idx; r.q = v.q; r.lv = v.lv; r.base = v.base; r.any = v.any; r.flag = v.flag;
         r.best = (v.wb, (ap_uint<6>)(63 - bw.countLeadingZeros()));
         out.write(r);
     }
@@ -369,7 +387,7 @@ static void best_read(hls::stream<Top> &in, int n, int clear, hls::stream<Best> 
 // shadow is a second copy of the ladder quantities (written from stage 2's results) so
 // the best level's quantity can be read at a different address than the one updated.
 // tobt keeps each side's latest {any, best idx, qty}; the untouched side is read from it.
-typedef ap_uint<1 + LVL_BITS + 32> side_t;          // {any, idx, qty}
+typedef ap_uint<2 + LVL_BITS + 32> side_t;          // {flag, any, idx, qty}
 
 static void assemble(hls::stream<Best> &in, int n, int clear, hls::stream<ap_uint<128>> &out) {
     static ap_uint<32> shadow[NSYM * 2 * L];
@@ -390,7 +408,7 @@ static void assemble(hls::stream<Best> &in, int n, int clear, hls::stream<ap_uin
             if (i < NSYM * 2) tobt[i] = 0;
         }
         hist_clear<SYM_BITS + 1 + LVL_BITS, 32>(hs_v);
-        hist_clear<SYM_BITS + 1, 1 + LVL_BITS + 32>(ht_v);
+        hist_clear<SYM_BITS + 1, 2 + LVL_BITS + 32>(ht_v);
     }
     for (int i = 0; i < n; i++) {
 #pragma HLS PIPELINE II=1 style=frp
@@ -405,21 +423,22 @@ static void assemble(hls::stream<Best> &in, int n, int clear, hls::stream<ap_uin
         laddr_t ba = (v.bk, v.best);
         ap_uint<32> bq = fwd<SYM_BITS + 1 + LVL_BITS, 32>(hs_a, hs_d, hs_v, ba, shadow[ba]);
 
-        side_t cur = (ap_uint<1>(v.any), v.best, bq);
+        side_t cur = (ap_uint<1>(v.flag), ap_uint<1>(v.any), v.best, bq);
         tobt[v.bk] = cur;
-        push<SYM_BITS + 1, 1 + LVL_BITS + 32>(ht_a, ht_d, ht_v, v.bk, cur, true);
+        push<SYM_BITS + 1, 2 + LVL_BITS + 32>(ht_a, ht_d, ht_v, v.bk, cur, true);
         book_t ob = v.bk ^ 1;                            // same symbol, other side
-        side_t oth = fwd<SYM_BITS + 1, 1 + LVL_BITS + 32>(ht_a, ht_d, ht_v, ob, tobt[ob]);
+        side_t oth = fwd<SYM_BITS + 1, 2 + LVL_BITS + 32>(ht_a, ht_d, ht_v, ob, tobt[ob]);
 
         side_t bid = v.bk[0] ? oth : cur, ask = v.bk[0] ? cur : oth;
         bool bany = bid[LVL_BITS + 32], aany = ask[LVL_BITS + 32];
+        ap_uint<32> bflag = ap_uint<32>(bid[LVL_BITS + 33]) << 31, aflag = ap_uint<32>(ask[LVL_BITS + 33]) << 31;
         idx_t bidx = bid(LVL_BITS + 31, 32), aidx = ask(LVL_BITS + 31, 32);
         ap_uint<32> bpx = v.base + (ap_uint<32>)bidx * TICK;
         ap_uint<32> apx = v.base + (ap_uint<32>)(idx_t)(L - 1 - aidx) * TICK;
         ap_uint<128> t;
-        t(31, 0)   = bany ? bpx : (ap_uint<32>)0;
+        t(31, 0)   = (bany ? bpx : (ap_uint<32>)0) | bflag;    // bit 31: fallback flag
         t(63, 32)  = bany ? (ap_uint<32>)bid(31, 0) : (ap_uint<32>)0;
-        t(95, 64)  = aany ? apx : (ap_uint<32>)0;
+        t(95, 64)  = (aany ? apx : (ap_uint<32>)0) | aflag;
         t(127, 96) = aany ? (ap_uint<32>)ask(31, 0) : (ap_uint<32>)0;
         out.write(t);
     }

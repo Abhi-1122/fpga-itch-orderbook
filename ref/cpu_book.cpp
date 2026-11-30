@@ -38,29 +38,26 @@ static int check(const std::string &dir, int levels) {
     auto base = load_bases(dir);
     RefBook ref(base.size());
     FastBook fast(base.size(), levels, base);
-    std::vector<Tob> truth(ops.size());
-    uint64_t mism = 0, outside = 0; size_t max_live = 0, max_lv = 0;
+    std::vector<Tob> truth(ops.size()), fastout(ops.size());
+    uint64_t mism = 0, flagged = 0; size_t max_live = 0, max_lv = 0;
     for (size_t i = 0; i < ops.size(); i++) {
         truth[i] = ref.apply(ops[i]);
-        Tob f = fast.apply(ops[i]);
-        unsigned s = op_sym(ops[i]);
-        // Is the true best outside the ladder window? (the one case the window can miss)
-        uint64_t lo = base[s], hi = base[s] + (uint64_t)(levels - 1) * TICK;
-        bool out = (truth[i].bid_px && (truth[i].bid_px < lo || truth[i].bid_px > hi)) ||
-                   (truth[i].ask_px && (truth[i].ask_px < lo || truth[i].ask_px > hi));
-        outside += out;
-        if (f != truth[i] && mism++ < 5)
-            fprintf(stderr, "mismatch op %zu sym %u: ref %u/%u %u/%u fast %u/%u %u/%u%s\n", i, s,
-                    truth[i].bid_px, truth[i].bid_qty, truth[i].ask_px, truth[i].ask_qty,
-                    f.bid_px, f.bid_qty, f.ask_px, f.ask_qty, out ? " (best outside window)" : "");
+        fastout[i] = fast.apply(ops[i]);
+        const Tob &t = truth[i], &f = fastout[i];
+        if (!tob_exact_where_unflagged(f, t, &flagged) && mism++ < 5)
+            fprintf(stderr, "mismatch op %zu sym %u: ref %u/%u %u/%u fast %u/%u %u/%u\n", i, op_sym(ops[i]),
+                    t.bid_px, t.bid_qty, t.ask_px, t.ask_qty, f.bid_px, f.bid_qty, f.ask_px, f.ask_qty);
         max_live = std::max(max_live, ref.live_orders());
-        max_lv = std::max(max_lv, ref.levels(s));
+        max_lv = std::max(max_lv, ref.levels(op_sym(ops[i])));
     }
     std::ofstream(dir + "/tob_ref.bin", std::ios::binary).write((const char *)truth.data(), truth.size() * sizeof(Tob));
+    std::ofstream(dir + "/tob_fast.bin", std::ios::binary).write((const char *)fastout.data(), fastout.size() * sizeof(Tob));
     printf("ops %zu  symbols %zu  levels/side %d\n", ops.size(), base.size(), levels);
     printf("max live orders %zu  max price levels of one symbol %zu\n", max_live, max_lv);
-    printf("ops with true best outside window %llu\n", (unsigned long long)outside);
-    printf("FastBook vs RefBook mismatches %llu  -> %s\n", (unsigned long long)mism, mism ? "FAIL" : "PASS");
+    printf("sides flagged for software fallback %llu of %zu (%.4f%%)\n", (unsigned long long)flagged,
+           2 * ops.size(), 100.0 * flagged / (2 * ops.size()));
+    printf("FastBook vs RefBook mismatches on unflagged sides %llu  -> %s\n", (unsigned long long)mism,
+           mism ? "FAIL" : "PASS");
     return mism ? 1 : 0;
 }
 

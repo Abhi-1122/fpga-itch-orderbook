@@ -34,6 +34,11 @@ inline Op make_op(unsigned type, unsigned sym, unsigned side, uint64_t ref,
 
 // ── Tob: top of book of the op's symbol after the op (FPGA -> host) ──────────
 // One Tob per Op, in op order. An empty side is price 0, qty 0.
+// Bit 31 of bid_px / ask_px is the FALLBACK flag of that side: the ladder window cannot
+// prove that side exact (a live order priced outside the window may be the best), so the
+// host must take that side from its software book. ITCH prices are < $200,000 (< 2^31).
+// Unflagged sides are exact. The hardware is never silently wrong.
+constexpr uint32_t FLAG = 1u << 31;
 struct Tob {
     uint32_t bid_px, bid_qty, ask_px, ask_qty;
     bool operator==(const Tob &o) const {
@@ -42,6 +47,15 @@ struct Tob {
     bool operator!=(const Tob &o) const { return !(*this == o); }
 };
 static_assert(sizeof(Tob) == 16, "Tob must be 16 bytes");
+
+// Flag-aware comparison of a windowed book (FastBook / FPGA) with the exact RefBook.
+// Returns false if an UNFLAGGED side differs; counts flagged sides in *flagged.
+inline bool tob_exact_where_unflagged(const Tob &got, const Tob &ref, uint64_t *flagged) {
+    bool ok = true;
+    if (got.bid_px & FLAG) ++*flagged; else ok &= got.bid_px == ref.bid_px && got.bid_qty == ref.bid_qty;
+    if (got.ask_px & FLAG) ++*flagged; else ok &= got.ask_px == ref.ask_px && got.ask_qty == ref.ask_qty;
+    return ok;
+}
 
 // ── Symbol table header written next to ops.bin ──────────────────────────────
 // syms.txt lines: "<slot> <ticker> <locate> <base_price> <n_ops>"

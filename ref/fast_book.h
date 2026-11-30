@@ -9,9 +9,12 @@
 //     Best level = count-leading-zeros on L1, then on one L0 word: O(1), no scanning.
 //   * order table: open-addressing hash (linear probing, backward-shift delete).
 //
-// Orders priced outside the ladder window (or off-tick) are tracked in the order table
-// but not on the ladder; the top of book is then only correct while the true best
-// stays inside the window. The checker counts such cases instead of hiding them.
+// Orders priced outside the ladder window (or off-tick) are tracked in the order table but
+// not on the ladder. Per symbol and side, live out-of-window orders are counted in two
+// classes: "better" (a bid above the window, an ask below it, or off-tick inside it) and
+// "worse". A side gets the FALLBACK flag (bit 31 of its price) when it has a better one,
+// or when its window is empty and it has a worse one: exactly the cases where the true
+// best might be outside the window. Unflagged sides are exact.
 #include "../common/ops.h"
 #include <cstring>
 #include <vector>
@@ -21,7 +24,7 @@ public:
     FastBook(int nsyms, int levels, const std::vector<uint32_t> &base, int log2_cap = 20)
         : L_(levels), W_(levels / 64), base_(base),
           qty_((size_t)nsyms * 2 * levels), l0_((size_t)nsyms * 2 * W_), l1_((size_t)nsyms * 2 * ((W_ + 63) / 64)),
-          cap_(1u << log2_cap), keys_(cap_, 0), vals_(cap_) {}
+          n_better_(nsyms * 2), n_worse_(nsyms * 2), cap_(1u << log2_cap), keys_(cap_, 0), vals_(cap_) {}
 
     Tob apply(const Op &op) {
         unsigned sym = op_sym(op);
@@ -47,11 +50,12 @@ public:
     size_t live_orders() const { return live_; }
 
 private:
-    struct Val { uint32_t shares; uint16_t idx; uint8_t sym, side, inwin; };
+    struct Val { uint32_t shares; uint16_t idx; uint8_t sym, side, inwin, better; };
     static constexpr uint32_t NONE = ~0u;
     int L_, W_;
     std::vector<uint32_t> base_, qty_;
     std::vector<uint64_t> l0_, l1_;
+    std::vector<uint32_t> n_better_, n_worse_;   // live out-of-window orders per {sym, side}
     uint32_t cap_;
     std::vector<uint64_t> keys_;   // 0 = empty slot (ITCH order refs are >= 1)
     std::vector<Val> vals_;
@@ -103,10 +107,14 @@ private:
         if (!shares || find(ref) != NONE) return;
         uint32_t s = hash(ref) & (cap_ - 1);
         while (keys_[s]) s = (s + 1) & (cap_ - 1);
-        Val v{shares, 0, (uint8_t)sym, (uint8_t)side, 0};
+        Val v{shares, 0, (uint8_t)sym, (uint8_t)side, 0, 0};
         v.inwin = index(sym, side, price, v.idx);
         keys_[s] = ref; vals_[s] = v; live_++;
-        if (v.inwin) level_add(sym, side, v.idx, shares);
+        if (v.inwin) { level_add(sym, side, v.idx, shares); return; }
+        uint64_t top_px = base_[sym] + (uint64_t)(L_ - 1) * TICK;
+        bool worse = side ? price > top_px : price < base_[sym];
+        vals_[s].better = !worse;
+        (worse ? n_worse_ : n_better_)[sym * 2 + side]++;
     }
 
     void reduce(uint64_t ref, uint32_t shares) {
@@ -116,6 +124,7 @@ private:
         uint32_t q = shares < v.shares ? shares : v.shares;
         v.shares -= q;
         if (v.inwin) level_add(v.sym, v.side, v.idx, -(int64_t)q);
+        else if (!v.shares) (v.better ? n_better_ : n_worse_)[v.sym * 2 + v.side]--;
         if (!v.shares) erase(s);
     }
 
@@ -128,7 +137,8 @@ private:
             int idx = w * 64 + 63 - __builtin_clzll(l0_[wrd(sym, side) + w]);
             qty = qty_[lvl(sym, side) + idx];
             px = base_[sym] + (uint32_t)(side ? L_ - 1 - idx : idx) * TICK;
-            return;
+            break;
         }
+        if (n_better_[sym * 2 + side] || (!px && n_worse_[sym * 2 + side])) px |= FLAG;
     }
 };

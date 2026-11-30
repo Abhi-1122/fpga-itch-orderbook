@@ -2,6 +2,7 @@
 // Order book kernel: parameters and stream token types.
 #include <ap_int.h>
 #include <hls_stream.h>
+#include "../common/ops.h"     // TICK, op/Tob layouts
 
 // ── Sizing ────────────────────────────────────────────────────────────────────
 constexpr int SYM_BITS = 6;                    // 64 symbols
@@ -11,7 +12,6 @@ constexpr int NSYM = 1 << SYM_BITS, L = 1 << LVL_BITS, NB = 1 << NB_BITS;
 constexpr int W = L / 64;                      // L0 bitmap words per side; L1 is W bits
 constexpr int WAYS = 4;
 constexpr int FW = 6;                          // forwarding history depth (>= read-to-write distance)
-constexpr unsigned TICK = 100;                 // $0.01 in ITCH Price(4) units
 constexpr unsigned long long HK1 = 0x9E3779B97F4Bull, HK2 = 0xC2B2AE3D27D5ull;   // odd 48-bit hash multipliers
 
 typedef ap_uint<SYM_BITS + 1> book_t;          // {sym, side}: one side of one symbol's book
@@ -26,20 +26,22 @@ struct Delta {        // orders -> ladder: change level idx of book bk by dq
     ap_int<33> dq;    // signed share change
     bool lv;          // true if a ladder level changes
     ap_uint<32> base; // price of level 0 for this symbol, carried along for the final price
+    ap_int<2> od;     // change in live out-of-window orders of bk (+1 add, -1 gone, 0)
+    bool ob;          // ... of the "better" class (else "worse")
 };
 struct Level {        // ladder -> l0_update: level idx now holds q shares
-    book_t bk; idx_t idx; ap_uint<32> q; bool lv; ap_uint<32> base;
+    book_t bk; idx_t idx; ap_uint<32> q; bool lv; ap_uint<32> base; ap_int<2> od; bool ob;
 };
 struct Word {         // l0_update -> l1_update: plus the new L0 word holding idx
-    book_t bk; idx_t idx; ap_uint<32> q; bool lv; ap_uint<32> base; ap_uint<64> w;
+    book_t bk; idx_t idx; ap_uint<32> q; bool lv; ap_uint<32> base; ap_int<2> od; bool ob; ap_uint<64> w;
 };
 struct Top {          // l1_update -> best_read: plus which L0 word holds the best level
     book_t bk; idx_t idx; ap_uint<32> q; bool lv; ap_uint<32> base; ap_uint<64> w;
-    bool any; word_t wb;
+    bool any; word_t wb; bool flag;   // flag: this side needs the software fallback
 };
 struct Best {         // best_read -> assemble: plus the best level itself
     book_t bk; idx_t idx; ap_uint<32> q; bool lv; ap_uint<32> base;
-    bool any; idx_t best;
+    bool any; idx_t best; bool flag;
 };
 
 extern "C" void ob_kernel(const ap_uint<512> *ops, ap_uint<512> *tobs, const ap_uint<32> *bases,
