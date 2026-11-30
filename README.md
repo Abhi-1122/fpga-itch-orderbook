@@ -2,20 +2,21 @@
 
 A 64-symbol limit order book written in **Vitis HLS (C++)** that processes **one market-data
 event per clock cycle** on an AMD Alveo U50. It replays a **full trading day of real NASDAQ
-TotalView-ITCH 5.0 data (46.5 million order events) in 203 ms**. Every one of the 46.5 million
+TotalView-ITCH 5.0 data (46.5 million order events) in 180 ms**. Every one of the 46.5 million
 top-of-book outputs is checked against two independent CPU order books, with **zero mismatches**.
 
 | Full NASDAQ day, 2019-12-30, 64 most active symbols | Result |
 |---|---|
 | Order events | **46,466,952** (adds, executions, cancels, deletes, replaces) |
-| FPGA throughput (U50, 232.7 MHz) | **228.5 M events/s**, 203.4 ms for the whole day (median of 5 runs) |
-| vs best CPU book on the same server | **12.2×** (18.7 M events/s) |
-| vs `std::map` book on the same server | **42×** (5.4 M events/s) |
+| FPGA throughput (U50, 262.6 MHz) | **258.1 M events/s**, 180.1 ms for the whole day (median of 5 runs) |
+| vs best CPU book, same server (Xeon E5-2640 v4) | **13.9×** (18.6 M events/s) |
+| vs best CPU book, modern laptop core (i7-12650H) | **7.4×** (34.9 M events/s) |
+| vs `std::map` book, same server | **49×** (5.3 M events/s) |
 | Mismatches vs CPU reference, all 5 runs | **0** of 46,466,952 × 5 |
 | Cycles per event, including kernel launches | **1.02** |
-| Book pipeline latency | **~53 cycles ≈ 228 ns**, the same for every event |
-| CPU book latency, same server: p50 / p99.99 / max | 65 ns / 1.0 µs / **4.9 ms** |
-| FPGA resources | 4.2% LUT, 2.9% FF, 9.5% BRAM, 70% URAM, 16 DSP |
+| Book pipeline latency | **~57 cycles ≈ 217 ns**, the same for every event |
+| CPU book latency, same server: p50 / p99.99 / max | 67 ns / 6.4 µs / **20 ms** |
+| FPGA resources | 4.3% LUT, 3.0% FF, 9.5% BRAM, 70% URAM, 16 DSP |
 
 The raw output from the card is in [`results/card/`](results/card/).
 
@@ -66,7 +67,10 @@ this one overflows **0** times ([`tools/hash_study.cpp`](tools/hash_study.cpp)).
 - free-running pipelines (`style=frp`);
 - an exact divide-by-100 by reciprocal multiply instead of a 36-cycle divider, checked for
   all 2^20 inputs in [`tools/div100_check.cpp`](tools/div100_check.cpp);
-- moving all per-event math out of the one-cycle recurrence.
+- moving all per-event math (hashes, divide, window checks) out of the one-cycle recurrence
+  into its own stage. After place-and-route this lifted the clock from 232.7 to 262.6 MHz and
+  cut per-event latency from 228 ns (~53 cycles) to 217 ns (~57 cycles at the faster clock). Both
+  builds were run on the card: [`results/card/`](results/card/).
 
 **5. Fitting the chip.** The first bitstream failed placement: 608 UltraRAMs needed, 544
 available. Packing two 32-bit price levels per 72-bit URAM word brought it to 448.
@@ -99,31 +103,37 @@ co-simulation:
 
 ## Benchmarks
 
-All numbers come from the U50 server (node08): the FPGA kernel and both CPU books run on the
-same machine and the same data.
+All numbers come from the U50 server: the FPGA kernel and both CPU books run on the same
+machine (Intel Xeon E5-2640 v4 @ 2.40 GHz) and the same data, the full NASDAQ day.
 
 | | Throughput | p50 | p99 | p99.9 | p99.99 | max |
 |---|---|---|---|---|---|---|
-| **FPGA kernel** (U50) | **228.5 M/s** | 228 ns | 228 ns | 228 ns | 228 ns | 228 ns |
-| `FastBook` (flat ladder + bitmaps + open addressing) | 18.7 M/s | 65 ns | 135 ns | 215 ns | 1.0 µs | 4.9 ms |
-| `RefBook` (`std::map` + `unordered_map`) | 5.4 M/s | 188 ns | 416 ns | 572 ns | 15.6 µs | 20 ms |
+| **FPGA kernel** (U50, 262.6 MHz) | **258.1 M/s** | 217 ns | 217 ns | 217 ns | 217 ns | 217 ns |
+| `FastBook` (flat ladder + bitmaps + open addressing) | 18.6 M/s | 67 ns | 136 ns | 231 ns | 6.4 µs | 20 ms |
+| `RefBook` (`std::map` + `unordered_map`) | 5.3 M/s | 189 ns | 413 ns | 561 ns | 15.4 µs | 21 ms |
 
-Full NASDAQ day, single core for the CPU books. On a quieter laptop core (i7-12650H, pinned),
-`FastBook` does 34.9 M/s with p50 37 ns and p99.99 2.3 µs.
+The CPU books run single-threaded. Their tails vary from run to run on this shared server:
+across three runs, `FastBook`'s p99.99 ranged from 394 ns to 6.4 µs and its max from 20 to
+22 ms. A modern laptop core is faster and quieter:
+
+| Same data, laptop i7-12650H (pinned core) | Throughput | p50 | p99 | p99.9 | p99.99 | max |
+|---|---|---|---|---|---|---|
+| `FastBook` | 34.9 M/s | 37 ns | 94 ns | 246 ns | 2.3 µs | 73 µs |
+| `RefBook` | 11.8 M/s | 91 ns | 222 ns | 377 ns | 5.5 µs | 1.3 ms |
 
 How the numbers are measured:
 - **FPGA throughput** is kernel execution time over the whole day, which is uploaded to HBM in
   8M-event chunks. The book stays in on-chip RAM between calls; the PCIe copies between chunks
   are not timed.
-- **FPGA latency** is the pipeline depth from the HLS schedule: 48 cycles of stage pipelines
-  plus FIFO hops, at the achieved 232.7 MHz. The pipelines are free-running with no
+- **FPGA latency** is the pipeline depth from the HLS schedule: 51 cycles of stage pipelines
+  plus about 6 FIFO hops, at the achieved 262.6 MHz. The pipelines are free-running with no
   data-dependent stalls, so every event takes the same time.
 - **CPU latency** is per-event `rdtsc` around each update, calibrated against `steady_clock`,
   with no trimming of outliers.
 
 What these numbers are not: they are not wire-to-wire. Events come from HBM, not from a network
 port, and a host-driven call costs ~52 µs of PCIe round trip (measured, `pcie_roundtrip_4ops_us`).
-The CPU's median per-event latency on a hot cache (65 ns) beats the FPGA pipeline (228 ns).
+The CPU's median per-event latency on a hot cache (37–67 ns) beats the FPGA pipeline (217 ns).
 The FPGA's wins are throughput and its tail: its worst case is its typical case.
 
 ## Repository layout

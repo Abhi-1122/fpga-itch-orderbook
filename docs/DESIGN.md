@@ -29,7 +29,7 @@ Executions and cancels carry only the order reference, not the price. So the boo
 host: ITCH file ──itch_conv──► 16-byte ops ──XRT──► HBM[0]
                                                       │ 512-bit bursts (4 ops per beat)
 FPGA kernel (DATAFLOW, every stage a PIPELINE II=1 loop, FIFOs between them):
-  load_beats → split → orders → ladder → l0_update → l1_update → best_read → assemble → pack → store_beats
+  load_beats → split → prep → orders → ladder → l0_update → l1_update → best_read → assemble → pack → store_beats
                                                                                                 │
 host: compares every Tob with the CPU books ◄──XRT── HBM[1] ◄───────────────────────────────────┘
 ```
@@ -126,8 +126,19 @@ Fixes, in order:
 | No valid bit (`live = shares != 0`) | one less state bit in the loop |
 | Bitmap split into 3 stages | the best-word read no longer uses the forwarding history late in the cycle |
 | `PIPELINE style=frp` | free-running pipeline: no stall enable fanned out to ~14,000 registers |
+| Per-op math moved into a `prep` stage | hashes, `/100`, window checks depend only on the op, not on the table |
 
-Result: `orders` 10.7 → 4.4 ns estimated; every other stage within budget.
+The first bitstream closed at 232.7 MHz (Vitis scales the clock down when timing fails). The
+routed critical path was not the hash-table recurrence but the window math chained in front
+of it: base lookup, subtract, the `/100` multiply, a `×100` check, then into the new entry,
+13 logic levels in one cycle. None of it depends on book state, so `prep` computes it a stage
+earlier, including both "worse" variants because a replace learns its side only in `orders`.
+That build closed at 262.6 MHz, and `orders` went from 13 to 8 pipeline cycles.
+
+| Build | Clock | Full NASDAQ day on the card | Pipeline latency |
+|---|---|---|---|
+| v1 | 232.7 MHz | 228.5 M events/s | ~53 cycles, 228 ns |
+| v2 (`prep` stage) | 262.6 MHz | 258.1 M events/s | ~57 cycles, 217 ns |
 
 ## 6. Correctness: never silently wrong
 
@@ -163,6 +174,6 @@ Verification, at every level:
 | Loop-carried dependencies and "why II blows up" | the read-modify-write stages; forwarding instead of a higher II |
 | Array partitioning | forwarding histories in registers (`ARRAY_PARTITION complete`) |
 | Memory customisation | URAM for big tables, duplicated RAMs for a third port |
-| DATAFLOW and FIFOs | 10 processes connected by `hls::stream` |
+| DATAFLOW and FIFOs | 11 processes connected by `hls::stream` |
 | `m_axi` bursts, HBM channels | 512-bit reads and writes, ops and results on separate pseudo-channels |
 | Host / XRT | `host/host.cpp` |
