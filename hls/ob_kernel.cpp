@@ -145,7 +145,7 @@ static void orders(hls::stream<ap_uint<128>> &in, const ap_uint<32> *bases, ap_u
         ap_uint<128> o = in.read();
         ap_uint<48> ref = o(47, 0);
         ap_uint<SYM_BITS> sym = o(48 + SYM_BITS - 1, 48);
-        ap_uint<3> type = o(58, 56);
+        unsigned type = o(58, 56);             // plain unsigned: compares cleanly with the OpType enum
         ap_uint<1> side = o[59];
         ap_uint<32> price = o(95, 64), shares = o(127, 96);
         ap_uint<32> b0 = base[sym];
