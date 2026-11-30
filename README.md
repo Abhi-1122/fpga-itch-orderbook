@@ -1,156 +1,170 @@
-# NSE Order Book Engine — Build Plan
+# FPGA Limit Order Book: a full NASDAQ day on an AMD Alveo U50
 
-> **Status: In Progress**
+A 64-symbol limit order book written in **Vitis HLS (C++)** that processes **one market-data
+event per clock cycle** on an AMD Alveo U50. It replays a **full trading day of real NASDAQ
+TotalView-ITCH 5.0 data (46.5 million order events) in 203 ms**. Every one of the 46.5 million
+top-of-book outputs is checked against two independent CPU order books, with **zero mismatches**.
 
-***
-
-## What This Project Is
-
-A **low-latency C++ order book engine for NSE/Nifty market data** — a system that ingests raw tick-level trade data, maintains a live representation of the bid and ask sides of the market at nanosecond-benchmarked speed, and surfaces market microstructure analytics on top.
-
-This is the class of infrastructure that sits at the core of every HFT and quant trading firm's technology stack. This is a simplified but technically correct and benchmarked implementation of it, built on real NSE/Nifty 50 data.
-
-***
-
-## Planned Architecture
-
-```
-NSE Historical CSV (Nifty 50 tick data)
-            ↓
-      Feed Parser (C++)
-      Converts rows → OrderEvent structs
-      Integer paise pricing, #pragma pack(1)
-            ↓
-   Order Book Engine (C++)
-   std::map bids/asks (Phase 2)
-   → Flat Price Ladder (Phase 3 optimization)
-   order_map: unordered_map<order_id → {side, price, qty}>
-   for O(1) delete and execute
-            ↓
-      rdtsc Benchmarking
-      P50 / P99 / P999 latency
-      Before (std::map) and After (flat ladder)
-            ↓
-      CSV Snapshot Export
-      TopOfBook at every tick event
-            ↓
-      Python Analytics (pandas)
-      Mid price · Bid-ask spread · Queue imbalance
-            ↓
-      Streamlit Dashboard
-      Live replay · Order book depth · Latency table
-```
-
-***
-
-## Planned Stack
-
-| Layer | Technology |
+| Full NASDAQ day, 2019-12-30, 64 most active symbols | Result |
 |---|---|
-| Order book engine | C++17 |
-| Benchmarking | `__rdtsc()`, `perf stat` |
-| Data source | NSE historical CSV (Nifty 50) |
-| Analytics | Python, pandas, matplotlib |
-| Dashboard | Streamlit, Plotly |
-| Build | CMake / Makefile |
+| Order events | **46,466,952** (adds, executions, cancels, deletes, replaces) |
+| FPGA throughput (U50, 232.7 MHz) | **228.5 M events/s**, 203.4 ms for the whole day (median of 5 runs) |
+| vs best CPU book on the same server | **12.2×** (18.7 M events/s) |
+| vs `std::map` book on the same server | **42×** (5.4 M events/s) |
+| Mismatches vs CPU reference, all 5 runs | **0** of 46,466,952 × 5 |
+| Cycles per event, including kernel launches | **1.02** |
+| Book pipeline latency | **~53 cycles ≈ 228 ns**, the same for every event |
+| CPU book latency, same server: p50 / p99.99 / max | 65 ns / 1.0 µs / **4.9 ms** |
+| FPGA resources | 4.2% LUT, 2.9% FF, 9.5% BRAM, 70% URAM, 16 DSP |
 
-***
+The raw output from the card is in [`results/card/`](results/card/).
 
-## Key Design Decisions (Planned)
+## What it does
 
-**Integer paise pricing, not `double`**
-NSE prices move in ₹0.05 ticks. All prices stored as `int64_t` paise (₹ × 100). Floating point arithmetic is non-associative — `(a + b) + c ≠ a + (b + c)` in IEEE 754. Exact integer arithmetic is required for correct financial computation.
+A market-data feed is a stream of order events: add an order, execute part of it, cancel
+part of it, delete it, replace it. After each event, a trading system needs the **top of book**
+for that symbol: best bid price and size, best ask price and size. Executions and cancels
+carry only the order's reference number, not its price or side, so the book keeps an
+**order table** (reference → side, price level, remaining shares) next to the **price ladder**
+(level → total shares), and has to find the new best level after every change.
 
-**`order_map` alongside the order book**
-Delete and Execute events carry only an `order_id`, not a price. Without a side-table mapping `order_id → {side, price, qty}`, processing a delete requires scanning the book. With `order_map`, delete and execute are O(1) hash lookups followed by a single map removal.
+On the FPGA this is a chain of hardware stages connected by FIFOs (Vitis HLS `DATAFLOW`).
+Every stage is a loop pipelined at **II=1**, so a new event enters each cycle:
 
-**Flat price ladder over `std::map`**
-`std::map` is a red-black tree — O(log n), pointer-chasing, cache-unfriendly. A pre-allocated array indexed by price level (`(price - min_price) / 5`) is O(1) and cache-sequential. This is the optimization that drops P99 from ~300–400ns to ~60–100ns.
+```
+HBM ─► split ─► prep ─► orders ─► ladder ─► l0_update ─► l1_update ─► best_read ─► assemble ─► HBM
+                hashes, hash table  shares     L0 bitmap    L1 bitmap +    best L0     best qty,
+                /100     (URAM)     per level  word         best word      word        both sides
+                         2×64K×4    (URAM)
+```
 
-**`rdtsc` over `clock_gettime`**
-`clock_gettime` has ~20–30ns syscall overhead — that overhead alone dominates sub-100ns measurements. `__rdtsc()` reads the CPU hardware time-stamp counter in a single instruction with no kernel involvement.
+## The hard parts
 
-***
+**1. Read-after-write hazards at one event per cycle.** Each book stage does a read-modify-write
+on its memory every cycle. Back-to-back events often hit the same order or price level, and the
+next read happens before the previous write has landed (a loop-carried dependency). Each stage
+keeps its last 6 writes in registers and **forwards** the newest matching one in place of the
+stale memory value, like a CPU pipeline. HLS is then told the memory has no inter-iteration
+dependency, so it schedules II=1. Stalling instead was measured on real data and would cost
+13–42% of throughput ([`tools/stall_study.cpp`](tools/stall_study.cpp)).
 
-## 6-Phase Build Plan
+**2. Finding the best price in O(1).** Each side has 8,192 price levels ($0.01 apart). A
+two-level bitmap (one bit per level, one bit per 64-level word) plus count-leading-zeros finds
+the best non-empty level in a fixed number of cycles, however many levels are occupied. Asks
+are stored mirrored so bids and asks share the same search.
 
-### Phase 1 — Foundation: Structs + Data Generator
-- [ DONE ] Define `OrderEvent` struct with `#pragma pack(1)`, paise pricing, all fields
-- [ DONE ] Define `TopOfBook` struct
-- [ DONE ] Write synthetic NSE-calibrated data generator (Poisson arrivals, ₹0.05 ticks)
-- [ DONE ] Write NSE CSV reader producing `OrderEvent` (same interface as synthetic generator)
+**3. An order table that never overflows.** A two-choice (d-left) hash table of 2 × 65,536
+buckets × 4 ways in UltraRAM. All 8 candidate slots are checked in parallel in one cycle. On the
+full NASDAQ day (165,333 live orders at peak), a single hash table overflows 2.8 million times;
+this one overflows **0** times ([`tools/hash_study.cpp`](tools/hash_study.cpp)).
 
-**Exit condition:** 1000 events generated and printed. Every price is a clean multiple of 5 paise. Zero floats.
+**4. Timing closure.** The first synthesis put the order-table stage at 10.7 ns against a
+3.33 ns target. Fixes:
+- an AND-OR forwarding mux with address-only select signals;
+- updating all 8 ways in parallel and selecting at the end;
+- splitting the bitmap into three stages;
+- free-running pipelines (`style=frp`);
+- an exact divide-by-100 by reciprocal multiply instead of a 36-cycle divider, checked for
+  all 2^20 inputs in [`tools/div100_check.cpp`](tools/div100_check.cpp);
+- moving all per-event math out of the one-cycle recurrence.
 
-***
+**5. Fitting the chip.** The first bitstream failed placement: 608 UltraRAMs needed, 544
+available. Packing two 32-bit price levels per 72-bit URAM word brought it to 448.
 
-### Phase 2 — Order Book Core: `std::map` Version
-- [ DONE ] Implement `OrderBook` with `std::map` bids (descending) + asks (ascending)
-- [ DONE ] Implement `order_map: unordered_map<order_id → {side, price, qty}>`
-- [ DONE ] Implement `add()`, `remove()`, `execute()`, `cancel()`, `snapshot()`
-- [ DONE ] Unit tests: 100 adds → 50 deletes → 20 executes → verify all sides correct
-- [ DONE ] Edge case tests: partial execute, level disappears when qty hits 0, crossed book prevention
+**6. Never silently wrong.** The ladder covers an $81.92 window per symbol. An order outside it
+is still tracked, and when it could be the true best, that side of the output carries a
+**fallback flag** for software to serve. On the NASDAQ day that is 7,048 of 92.9 million sides
+(0.0076%), all outside 9:30–16:00.
 
-**Exit condition:** All correctness tests pass. Book state manually verifiable after mixed event sequences.
+Every design decision, and the course concept it comes from, is in
+[`docs/DESIGN.md`](docs/DESIGN.md).
 
-***
+## Verification
 
-### Phase 3 — Benchmarking + Flat Price Ladder
-- [ DONE ] Integrate `rdtsc` benchmarking wrapper, compute P50 / P99 / P999 over 1M events
-- [ DONE ] Record baseline `std::map` latency numbers
-- [ DONE ] Implement `PriceLadder`: pre-allocated `int32_t qty[LEVELS]`, indexed by `(price - min_price) / 5`
-- [ DONE ] Swap `std::map` for `PriceLadder` (external API unchanged)
-- [ DONE ] Re-benchmark: record improved P50 / P99 / P999
+| Level | Check | Data |
+|---|---|---|
+| CPU | `FastBook` (C++ model of the FPGA algorithm) == `RefBook` (`std::map`) on every unflagged side | full BX and NASDAQ days |
+| C simulation | kernel == `FastBook` bit for bit (flags included), and == `RefBook` on unflagged sides | stress set, full BX day, full NASDAQ day |
+| C/RTL co-simulation | same checks on the cycle-accurate RTL, which is where a missing forward would show | 16K-event adversarial stress set |
+| Hardware | same checks on every output of every run on the U50 | full BX and NASDAQ days, 5 runs each |
 
-**Exit condition:** Before/after benchmark table in hand. P99 drop from ~300–400ns (`std::map`) to ~60–100ns (flat ladder).
+C simulation cannot catch a forwarding bug, because in C every write is visible at once.
+[`tools/stress_gen.cpp`](tools/stress_gen.cpp) generates an adversarial stream for the
+co-simulation:
+- refs built by inverting the hash so they collide in the same buckets of both tables;
+- back-to-back events on one order;
+- the best level emptied over and over;
+- prices on bitmap word boundaries;
+- out-of-window orders.
 
-## Benchmark Results after implementing phase 3
-*1M events on Nifty 50 synthetic data, Intel CPU @ 4.7GHz boost, taskset -c 0*
+## Benchmarks
 
-| Implementation     | P50      | P99      | P99.9    | Throughput     |
-|--------------------|----------|----------|----------|----------------|
-| `std::map`         | 88.5 ns  | 322.1 ns | 564.3 ns | 9.8M ops/sec   |
-| Flat price ladder  | 12.8 ns  | **92.8 ns**  | 122.6 ns | **49.5M ops/sec** |
-| **Speedup**        | **6.9x** | **3.5x** | **4.6x** | **5.1x**       |
+All numbers come from the U50 server (node08): the FPGA kernel and both CPU books run on the
+same machine and the same data.
 
-***
+| | Throughput | p50 | p99 | p99.9 | p99.99 | max |
+|---|---|---|---|---|---|---|
+| **FPGA kernel** (U50) | **228.5 M/s** | 228 ns | 228 ns | 228 ns | 228 ns | 228 ns |
+| `FastBook` (flat ladder + bitmaps + open addressing) | 18.7 M/s | 65 ns | 135 ns | 215 ns | 1.0 µs | 4.9 ms |
+| `RefBook` (`std::map` + `unordered_map`) | 5.4 M/s | 188 ns | 416 ns | 572 ns | 15.6 µs | 20 ms |
 
-### Phase 4 — Pipeline + CSV Export
-- [ ] Wire main loop: NSE CSV → parser → order book → `snapshot()` → output CSV
-- [ ] Output CSV columns: `timestamp_ns, best_bid_price, best_bid_qty, best_ask_price, best_ask_qty`
-- [ ] Run on real NSE Nifty 50 historical session
-- [ ] Sanity check: bid always below ask, spread 1–3 ticks for liquid instruments
+Full NASDAQ day, single core for the CPU books. On a quieter laptop core (i7-12650H, pinned),
+`FastBook` does 34.9 M/s with p50 37 ns and p99.99 2.3 µs.
 
-**Exit condition:** Valid output CSV from a full NSE trading session.
+How the numbers are measured:
+- **FPGA throughput** is kernel execution time over the whole day, which is uploaded to HBM in
+  8M-event chunks. The book stays in on-chip RAM between calls; the PCIe copies between chunks
+  are not timed.
+- **FPGA latency** is the pipeline depth from the HLS schedule: 48 cycles of stage pipelines
+  plus FIFO hops, at the achieved 232.7 MHz. The pipelines are free-running with no
+  data-dependent stalls, so every event takes the same time.
+- **CPU latency** is per-event `rdtsc` around each update, calibrated against `steady_clock`,
+  with no trimming of outliers.
 
-***
+What these numbers are not: they are not wire-to-wire. Events come from HBM, not from a network
+port, and a host-driven call costs ~52 µs of PCIe round trip (measured, `pcie_roundtrip_4ops_us`).
+The CPU's median per-event latency on a hot cache (65 ns) beats the FPGA pipeline (228 ns).
+The FPGA's wins are throughput and its tail: its worst case is its typical case.
 
-### Phase 5 — Python Analytics
-- [ ] Mid price: `(best_bid + best_ask) / 2`
-- [ ] Bid-ask spread: `best_ask - best_bid` in rupees
-- [ ] Queue imbalance: `(bid_qty - ask_qty) / (bid_qty + ask_qty)`
-- [ ] Time series plots for all three signals
-- [ ] Summary stats: mean spread, spread distribution histogram, imbalance autocorrelation
+## Repository layout
 
-**Exit condition:** Three interpretable plots from a real Nifty session. Spread tighter 10am–2pm IST, wider at open/close.
+| Path | What |
+|---|---|
+| `hls/ob_kernel.cpp`, `hls/ob.h` | the FPGA kernel |
+| `hls/tb.cpp` | C-sim / co-sim testbench |
+| `hls/*.cfg`, `hls/Makefile`, `hls/slurm.sh` | build flow |
+| `host/host.cpp` | XRT host: runs the card, verifies every output, CPU baselines |
+| `ref/ref_book.h` | `RefBook`, the specification: plain `std::map` book |
+| `ref/fast_book.h` | `FastBook`: the FPGA algorithm in C++, also the fast CPU baseline |
+| `ref/cpu_book.cpp` | CPU check and benchmark driver |
+| `tools/itch_conv.cpp` | ITCH 5.0 parser: symbol selection and fixed 16-byte events |
+| `tools/stress_gen.cpp` | adversarial hazard stress generator |
+| `tools/*_study.cpp`, `tools/div100_check.cpp` | measurements behind the design decisions |
+| `docs/DESIGN.md` | design walkthrough |
+| `results/card/` | raw output of the hardware runs |
+| `legacy/` | the earlier CPU-only version of this project (NSE tick data) |
 
-***
+## Reproducing
 
-### Phase 6 — Streamlit Dashboard + README
-- [ ] Dashboard: mid price + spread band, order book depth bars, queue imbalance, order flow stats, benchmark table
-- [ ] Replay mode: scrub through trading session via slider
-- [ ] Architecture diagram (Excalidraw → PNG)
-- [ ] Final README: architecture, benchmark table, setup instructions, queue imbalance explanation
-- [ ] 60-second screen capture → GIF embedded in README
+CPU side (any Linux machine):
 
-**Exit condition:** Clone → two commands → dashboard running on Nifty data.
+```bash
+make && make studies
+scripts/fetch.sh 'https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/12302019.NASDAQ_ITCH50.gz' 3524013057 data/raw/nasdaq_20191230.gz 12
+scripts/prep_data.sh data/raw/nasdaq_20191230.gz data/itch_nasdaq    # parse, pick 64 symbols, CPU check
+build/cpu_book bench data/itch_nasdaq 8192                            # CPU benchmarks
+OB_DATA=$PWD/data build/tb itch_nasdaq                                # kernel C simulation, full day
+```
 
-***
+FPGA side (Vitis 2025.1, platform `xilinx_u50_gen3x16_xdma_5_202210_1`):
 
-## Planned Analytics
+```bash
+cd hls
+make csim cosim       # C simulation, then C/RTL co-simulation on the stress set
+make hw host          # bitstream (~2.5 h) and XRT host
+zstd -19 ../data/itch_nasdaq/ops.bin -o <dir>/ops.bin.zst && cp ../data/itch_nasdaq/syms.txt <dir>/
+./card_run.sh <dir> 5 # run on the card through the cluster's submission gate
+```
 
-**Queue Imbalance** — `(bid_qty - ask_qty) / (bid_qty + ask_qty)` — ranges from -1 (full sell pressure) to +1 (full buy pressure). A well-documented short-term directional signal in equity microstructure (Cont et al., 2014). Positive imbalance predicts upward price movement over the next few ticks with statistically significant frequency.
-
-**Bid-Ask Spread** — direct liquidity measure. Tight spread = institutional participation, deep book. Wide spread = uncertainty or thin market. Plotting intraday spread on Nifty 50 reveals characteristic patterns around market open, lunch hour, and close.
-
-**Mid Price** — `(best_bid + best_ask) / 2` — the best estimate of fair value at each tick, more stable than last trade price.
+The BX day used for the second dataset is
+`https://emi.nasdaq.com/ITCH/Nasdaq%20BX%20ITCH/20190730.BX_ITCH_50.gz`.
