@@ -6,3 +6,8 @@ data/raw/
 build/
 *.o
 __pycache__/
+data/itch/
+data/itch_*/
+data/stress/
+data/*_stats.tsv
+hls/build/
