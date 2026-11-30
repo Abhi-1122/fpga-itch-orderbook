@@ -20,6 +20,14 @@ typedef ap_uint<LVL_BITS - 6> word_t;          // L0 word index within one side
 
 // ── Tokens between stages ─────────────────────────────────────────────────────
 // Every stage passes the fields later stages need; one token per op all the way down.
+struct Pre {          // prep -> orders: the op plus everything computable from it alone
+    ap_uint<48> ref; ap_uint<SYM_BITS> sym; ap_uint<3> type; ap_uint<1> side; ap_uint<32> shares;
+    ap_uint<32> base;                  // price of level 0 for this symbol
+    ap_uint<NB_BITS> a1, a2;           // bucket in table 1 / table 2
+    ap_uint<LVL_BITS> tick;            // (price - base) / 100, unmirrored
+    bool inwin;                        // on a tick inside the window
+    bool worse_b, worse_a;             // outside on the "worse" end if a bid / if an ask
+};
 struct Delta {        // orders -> ladder: change level idx of book bk by dq
     book_t bk;        // book whose top of book is reported (op's symbol, touched side)
     idx_t idx;        // ladder index (asks mirrored: best is the highest index on both sides)

@@ -2,9 +2,9 @@
 //
 // One op in, one top-of-book out, every clock cycle (II=1), as a DATAFLOW chain:
 //
-//   load_beats -> split -> orders -> ladder -> l0_update -> l1_update -> best_read -> assemble -> pack -> store_beats
-//   (HBM 512b)             hash      shares    L0 bitmap    L1 bitmap +   best L0     best qty,
-//                          table     per level word         best word     word        both sides
+//   load_beats -> split -> prep -> orders -> ladder -> l0_update -> l1_update -> best_read -> assemble -> pack -> store_beats
+//   (HBM 512b)          hashes,   hash      shares    L0 bitmap    L1 bitmap +   best L0     best qty,
+//                       /100      table     per level word         best word     word        both sides
 //
 // Each book stage owns its memory and does one read-modify-write per cycle. The next op
 // can touch the same address before the previous write has landed (a loop-carried
@@ -107,8 +107,40 @@ static ap_uint<NB_BITS> hash(ap_uint<48> ref, ap_uint<48> k) {
     return m(47, 48 - NB_BITS);
 }
 
-static void orders(hls::stream<ap_uint<128>> &in, const ap_uint<32> *bases, ap_uint<64> *stats,
-                   int n, int clear, hls::stream<Delta> &out) {
+// prep: everything that depends only on the op itself, a stage ahead of orders. It has no
+// state, so HLS can pipeline it as deep as the multiplies need; in orders the same logic sat
+// inside the one-cycle read-modify-write and capped the clock at 233 MHz.
+static void prep(hls::stream<ap_uint<128>> &in, const ap_uint<32> *bases, int n, hls::stream<Pre> &out) {
+    ap_uint<32> base[NSYM];
+    for (int s = 0; s < NSYM; s++) {
+#pragma HLS PIPELINE II=1
+        base[s] = bases[s];
+    }
+    for (int i = 0; i < n; i++) {
+#pragma HLS PIPELINE II=1
+        ap_uint<128> o = in.read();
+        Pre p;
+        p.ref = o(47, 0); p.sym = o(48 + SYM_BITS - 1, 48); p.type = o(58, 56); p.side = o[59];
+        p.shares = o(127, 96);
+        ap_uint<32> price = o(95, 64), b0 = base[p.sym];
+        p.base = b0;
+        // Ladder index = (price - base) / 100. A '/' would become a 36-cycle sequential
+        // divider; inside the window the offset is < 2^20, where (x * 671089) >> 26 == x / 100
+        // exactly (checked for every x by tools/div100_check.cpp), so one small multiply does it.
+        ap_uint<32> off = price - b0;
+        ap_uint<20> o20 = off(19, 0);
+        p.tick = (ap_uint<40>(o20) * 671089) >> 26;
+        p.inwin = price >= b0 && off < (ap_uint<32>)(L * TICK) && o20 == (ap_uint<20>)(p.tick * TICK);
+        // Out of window: "worse" = a bid below / an ask above the window (can only be the best
+        // when the window side is empty); anything else outside is "better" (see stage 4).
+        p.worse_b = price < b0;
+        p.worse_a = price > b0 + (L - 1) * TICK;
+        p.a1 = hash(p.ref, HK1); p.a2 = hash(p.ref, HK2);
+        out.write(p);
+    }
+}
+
+static void orders(hls::stream<Pre> &in, ap_uint<64> *stats, int n, int clear, hls::stream<Delta> &out) {
     static bucket_t t1[NB], t2[NB];
 #pragma HLS BIND_STORAGE variable=t1 type=ram_2p impl=uram
 #pragma HLS BIND_STORAGE variable=t2 type=ram_2p impl=uram
@@ -121,7 +153,6 @@ static void orders(hls::stream<ap_uint<128>> &in, const ap_uint<32> *bases, ap_u
 #pragma HLS ARRAY_PARTITION variable=h2_v type=complete
     static bool repl_ok = false;               // did the last REPL_DEL find its order?
     static ap_uint<1> repl_side = 0;           // ... and on which side was it
-    ap_uint<32> base[NSYM];
 
     if (clear) {
         for (int i = 0; i < NB; i++) {
@@ -132,41 +163,28 @@ static void orders(hls::stream<ap_uint<128>> &in, const ap_uint<32> *bases, ap_u
         hist_clear<NB_BITS, 4 * 96>(h2_v);
         repl_ok = false;
     }
-    for (int s = 0; s < NSYM; s++) {
-#pragma HLS PIPELINE II=1
-        base[s] = bases[s];
-    }
-
     ap_uint<32> n_over = 0, n_outwin = 0, n_unknown = 0;
     for (int i = 0; i < n; i++) {
 #pragma HLS PIPELINE II=1 style=frp
 #pragma HLS DEPENDENCE variable=t1 type=inter dependent=false
 #pragma HLS DEPENDENCE variable=t2 type=inter dependent=false
-        ap_uint<128> o = in.read();
-        ap_uint<48> ref = o(47, 0);
-        ap_uint<SYM_BITS> sym = o(48 + SYM_BITS - 1, 48);
-        unsigned type = o(58, 56);             // plain unsigned: compares cleanly with the OpType enum
-        ap_uint<1> side = o[59];
-        ap_uint<32> price = o(95, 64), shares = o(127, 96);
-        ap_uint<32> b0 = base[sym];
+        Pre p = in.read();
+        ap_uint<48> ref = p.ref;
+        ap_uint<SYM_BITS> sym = p.sym;
+        unsigned type = p.type;                // plain unsigned: compares cleanly with the OpType enum
+        ap_uint<1> side = p.side;
+        ap_uint<32> shares = p.shares, b0 = p.base;
+        ap_uint<NB_BITS> a1 = p.a1, a2 = p.a2;
+        bool inwin = p.inwin;
 
-        // Everything that depends only on the op itself (off the critical loop).
         bool is_add = type == OP_ADD || (type == OP_REPL_ADD && repl_ok);
         bool rem = type >= OP_EXEC && type <= OP_REPL_DEL;
         bool part = type == OP_EXEC || type == OP_CANCEL;
+        // A replace's new order takes the side of the order it replaced (last REPL_DEL), so
+        // the side is only known here; prep supplies both variants and this picks one.
         ap_uint<1> aside = type == OP_REPL_ADD ? repl_side : side;
-        // Ladder index = (price - base) / 100. A '/' would become a 36-cycle sequential
-        // divider; inside the window the offset is < 2^20, where (x * 671089) >> 26 == x / 100
-        // exactly (checked for every x by tools/div100_check.cpp), so one small multiply does it.
-        ap_uint<32> off = price - b0;
-        ap_uint<20> o20 = off(19, 0);
-        ap_uint<LVL_BITS> tick = (ap_uint<40>(o20) * 671089) >> 26;
-        bool inwin = price >= b0 && off < (ap_uint<32>)(L * TICK) && o20 == (ap_uint<20>)(tick * TICK);
-        idx_t idx = aside ? (idx_t)(L - 1 - tick) : (idx_t)tick;
-        ap_uint<NB_BITS> a1 = hash(ref, HK1), a2 = hash(ref, HK2);
-        // Out of window: "worse" = a bid below / an ask above the window (can only be the best
-        // when the window side is empty); anything else outside is "better" (see stage 4).
-        bool worse = aside ? price > b0 + (L - 1) * TICK : price < b0;
+        idx_t idx = aside ? (idx_t)~p.tick : (idx_t)p.tick;   // asks mirrored: L-1-tick
+        bool worse = aside ? p.worse_a : p.worse_b;
         ap_uint<96> ne = 0;                    // the entry an add would insert
         ne(47, 0) = ref; ne[48] = aside; ne[49] = inwin; ne[50] = !worse; ne(63, 51) = idx; ne(95, 64) = shares;
 
@@ -464,11 +482,12 @@ extern "C" void ob_kernel(const ap_uint<512> *ops, ap_uint<512> *tobs, const ap_
                           ap_uint<64> *stats, int n, int clear) {
 #pragma HLS INTERFACE mode=m_axi port=ops bundle=gmem0 depth=4096 max_read_burst_length=64
 #pragma HLS INTERFACE mode=m_axi port=tobs bundle=gmem1 depth=4096 max_write_burst_length=64
-#pragma HLS INTERFACE mode=m_axi port=bases bundle=gmem2 depth=64
+#pragma HLS INTERFACE mode=m_axi port=bases bundle=gmem3 depth=64
 #pragma HLS INTERFACE mode=m_axi port=stats bundle=gmem2 depth=4
 #pragma HLS DATAFLOW
     hls::stream<ap_uint<512>, 64> s_in, s_out;
     hls::stream<ap_uint<128>, 16> s_op, s_tob;
+    hls::stream<Pre, 16> s_p;
     hls::stream<Delta, 16> s_d;
     hls::stream<Level, 16> s_l;
     hls::stream<Word, 16> s_w;
@@ -476,7 +495,8 @@ extern "C" void ob_kernel(const ap_uint<512> *ops, ap_uint<512> *tobs, const ap_
     hls::stream<Best, 16> s_b;
     load_beats(ops, n, s_in);
     split(s_in, n, s_op);
-    orders(s_op, bases, stats, n, clear, s_d);
+    prep(s_op, bases, n, s_p);
+    orders(s_p, stats, n, clear, s_d);
     ladder(s_d, n, clear, s_l);
     l0_update(s_l, n, clear, s_w);
     l1_update(s_w, n, clear, s_t);
