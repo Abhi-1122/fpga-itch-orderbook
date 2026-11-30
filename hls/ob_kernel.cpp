@@ -99,6 +99,7 @@ static void store_beats(hls::stream<ap_uint<512>> &in, int n, ap_uint<512> *tobs
 // one-cycle loop is: forward -> compare/subtract per way -> select.
 typedef ap_uint<4 * 96> bucket_t;
 static_assert(LVL_BITS <= 13, "entry idx field is 13 bits");
+static_assert(L * TICK <= (1 << 20), "ladder window offset must fit the 20-bit /100 trick");
 
 static ap_uint<NB_BITS> hash(ap_uint<48> ref, ap_uint<48> k) {
 #pragma HLS INLINE
@@ -154,9 +155,13 @@ static void orders(hls::stream<ap_uint<128>> &in, const ap_uint<32> *bases, ap_u
         bool rem = type >= OP_EXEC && type <= OP_REPL_DEL;
         bool part = type == OP_EXEC || type == OP_CANCEL;
         ap_uint<1> aside = type == OP_REPL_ADD ? repl_side : side;
+        // Ladder index = (price - base) / 100. A '/' would become a 36-cycle sequential
+        // divider; inside the window the offset is < 2^20, where (x * 671089) >> 26 == x / 100
+        // exactly (checked for every x by tools/div100_check.cpp), so one small multiply does it.
         ap_uint<32> off = price - b0;
-        ap_uint<32> tick = off / TICK;
-        bool inwin = price >= b0 && off % TICK == 0 && tick < L;
+        ap_uint<20> o20 = off(19, 0);
+        ap_uint<LVL_BITS> tick = (ap_uint<40>(o20) * 671089) >> 26;
+        bool inwin = price >= b0 && off < (ap_uint<32>)(L * TICK) && o20 == (ap_uint<20>)(tick * TICK);
         idx_t idx = aside ? (idx_t)(L - 1 - tick) : (idx_t)tick;
         ap_uint<NB_BITS> a1 = hash(ref, HK1), a2 = hash(ref, HK2);
         // Out of window: "worse" = a bid below / an ask above the window (can only be the best
