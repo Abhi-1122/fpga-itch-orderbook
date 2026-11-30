@@ -1,0 +1,8 @@
+phase1
+phase2
+phase3
+phase4
+data/raw/
+build/
+*.o
+__pycache__/
