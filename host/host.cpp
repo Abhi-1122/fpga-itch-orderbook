@@ -71,7 +71,10 @@ int main(int argc, char **argv) {
 
         // ── CPU baselines on this machine ─────────────────────────────────────
         double tpn = tsc_per_ns();
-        printf("CPU: TSC %.3f GHz\n", tpn);
+        std::string cpu, line;
+        for (std::ifstream ci("/proc/cpuinfo"); std::getline(ci, line);)
+            if (!line.rfind("model name", 0)) { cpu = line.substr(line.find(':') + 2); break; }
+        printf("CPU: %s, TSC %.3f GHz\n", cpu.c_str(), tpn);
         BenchResult cref = bench_one<RefBook>("RefBook", ops, make_ref, 3, tpn);
         BenchResult cfast = bench_one<FastBook>("FastBook", ops, make_fast, 3, tpn);
 
@@ -136,7 +139,7 @@ int main(int argc, char **argv) {
           << "\nfpga_mops " << n / med / 1e3 << "\nfpga_ns_per_op " << med * 1e6 / n
           << "\nhash_overflows " << st[0] << "\nadds_outside_window " << st[1] << "\nunknown_refs " << st[2]
           << "\npcie_roundtrip_4ops_us_p50 " << rt[rt.size() / 2] << "\npcie_roundtrip_4ops_us_p99 " << rt[rt.size() * 99 / 100]
-          << "\ncpu_tsc_ghz " << tpn;
+          << "\ncpu_tsc_ghz " << tpn << "\ncpu_model " << cpu;
         for (auto &[name, b] : {std::pair<const char *, BenchResult>{"cpu_ref", cref}, {"cpu_fast", cfast}})
             m << "\n" << name << "_mops " << b.mops << "\n" << name << "_p50_ns " << b.p50 << "\n" << name << "_p99_ns "
               << b.p99 << "\n" << name << "_p999_ns " << b.p999 << "\n" << name << "_p9999_ns " << b.p9999
