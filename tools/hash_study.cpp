@@ -6,7 +6,7 @@
 #include <vector>
 static uint32_t mh(uint64_t r,uint64_t K,int bits){return (uint32_t)(((r*K)&0xFFFFFFFFFFFFull)>>(48-bits));}
 int main(int c,char**v){FILE*f=fopen(v[1],"rb");std::vector<Op> o;Op x;while(fread(&x,16,1,f))o.push_back(x);
- for(int bits:{10,11,12,13,15}) for(int two:{0,1}){ int NBk=1<<bits; std::vector<int> c1(NBk),c2(NBk);
+ for(int bits:{10,11,12,13,15,16}) for(int two:{0,1}){ int NBk=1<<bits; std::vector<int> c1(NBk),c2(NBk);
   std::unordered_map<uint64_t,std::pair<int,uint32_t>> live; long over=0; size_t mxl=0; bool rok=false;
   for(auto&op:o){uint64_t r=op_ref(op);unsigned t=op_type(op);
    if(t==OP_ADD||(t==OP_REPL_ADD&&rok)){ if(!op.shares||live.count(r))continue; uint32_t a=mh(r,0x9E3779B97F4Bull,bits),b=mh(r,0xC2B2AE3D27D5ull,bits);

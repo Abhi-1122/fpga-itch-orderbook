@@ -7,7 +7,7 @@
 // ── Sizing ────────────────────────────────────────────────────────────────────
 constexpr int SYM_BITS = 6;                    // 64 symbols
 constexpr int LVL_BITS = 13;                   // 8192 levels per side ($81.92 of $0.01 ticks)
-constexpr int NB_BITS  = 15;                   // 2 tables x 32768 buckets x 4 ways = 262144 live orders
+constexpr int NB_BITS  = 16;                   // 2 tables x 65536 buckets x 4 ways = 524288 live orders
 constexpr int NSYM = 1 << SYM_BITS, L = 1 << LVL_BITS, NB = 1 << NB_BITS;
 constexpr int W = L / 64;                      // L0 bitmap words per side; L1 is W bits
 constexpr int WAYS = 4;

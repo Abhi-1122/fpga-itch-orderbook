@@ -22,7 +22,7 @@
 
 // Must match hash()/HK1/HK2/NB_BITS in hls/.
 static const uint64_t M48 = (1ull << 48) - 1, HK[2] = {0x9E3779B97F4Bull, 0xC2B2AE3D27D5ull};
-static const int NB_BITS = 15;
+static const int NB_BITS = 16;
 static uint32_t bucket(uint64_t r, int t) { return (uint32_t)(((r * HK[t]) & M48) >> (48 - NB_BITS)); }
 static uint64_t inv48(uint64_t k) { uint64_t x = k; for (int i = 0; i < 6; i++) x *= 2 - k * x; return x & M48; }
 
