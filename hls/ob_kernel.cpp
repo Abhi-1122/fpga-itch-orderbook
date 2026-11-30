@@ -254,7 +254,7 @@ static void orders(hls::stream<ap_uint<128>> &in, const ap_uint<32> *bases, ap_u
 // waste over half of it (1M levels = 256 URAMs per copy instead of 128; the U50 has 544
 // in the user region).
 typedef ap_uint<SYM_BITS + LVL_BITS> paddr_t;       // {sym, side, idx / 2}: one pair word
-static ap_uint<32> half(ap_uint<64> p, bool hi) { return hi ? (ap_uint<32>)p(63, 32) : (ap_uint<32>)p(31, 0); }
+static ap_uint<32> pick(ap_uint<64> p, bool hi) { return hi ? (ap_uint<32>)p(63, 32) : (ap_uint<32>)p(31, 0); }
 
 static void ladder(hls::stream<Delta> &in, int n, int clear, hls::stream<Level> &out) {
     static ap_uint<64> qty[NSYM * L];
@@ -277,12 +277,12 @@ static void ladder(hls::stream<Delta> &in, int n, int clear, hls::stream<Level> 
         paddr_t a = (d.bk, d.idx(LVL_BITS - 1, 1));
         bool hi = d.idx[0];
         ap_uint<64> p = fwd<SYM_BITS + LVL_BITS, 64>(hq_a, hq_d, hq_v, a, qty[a]);
-        ap_uint<32> nq = half(p, hi) + d.dq;
+        ap_uint<32> nq = pick(p, hi) + d.dq;
         ap_uint<64> np = hi ? (ap_uint<64>)(nq, p(31, 0)) : (ap_uint<64>)(p(63, 32), nq);
         if (!d.lv) np = p;
         if (d.lv) qty[a] = np;
         push<SYM_BITS + LVL_BITS, 64>(hq_a, hq_d, hq_v, a, np, d.lv);
-        Level v; v.bk = d.bk; v.idx = d.idx; v.q = half(np, hi); v.qp = np; v.lv = d.lv; v.base = d.base;
+        Level v; v.bk = d.bk; v.idx = d.idx; v.q = pick(np, hi); v.qp = np; v.lv = d.lv; v.base = d.base;
         v.od = d.od; v.ob = d.ob;
         out.write(v);
     }
@@ -434,7 +434,7 @@ static void assemble(hls::stream<Best> &in, int n, int clear, hls::stream<ap_uin
         if (v.lv) shadow[sa] = v.qp;
         push<SYM_BITS + LVL_BITS, 64>(hs_a, hs_d, hs_v, sa, v.qp, v.lv);
         paddr_t ba = (v.bk, v.best(LVL_BITS - 1, 1));
-        ap_uint<32> bq = half(fwd<SYM_BITS + LVL_BITS, 64>(hs_a, hs_d, hs_v, ba, shadow[ba]), v.best[0]);
+        ap_uint<32> bq = pick(fwd<SYM_BITS + LVL_BITS, 64>(hs_a, hs_d, hs_v, ba, shadow[ba]), v.best[0]);
 
         side_t cur = (ap_uint<1>(v.flag), ap_uint<1>(v.any), v.best, bq);
         tobt[v.bk] = cur;
