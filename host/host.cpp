@@ -1,10 +1,12 @@
 // host: run the order book kernel on the U50 and verify it against the CPU reference.
 //
-//   ./host [design.xclbin] [reps]       inputs/ops.bin, inputs/syms.txt
+//   ./host [design.xclbin] [reps]       inputs/ops.bin (or ops.bin.zst), inputs/syms.txt
 //
 // 1. RefBook (plain std::map) and FastBook (CPU model of the kernel's algorithm) replay the day.
 // 2. CPU baselines on this machine: RefBook and FastBook throughput + per-op latency.
-// 3. FPGA: ops copied to HBM once; per rep: clear, then a timed run of the whole day.
+// 3. FPGA: per rep: clear, then the day in chunks of CHUNK ops (one HBM pseudo-channel holds
+//    256 MB). The book lives in on-chip RAM and persists across calls, so chunking does not
+//    change the result. Only kernel execution is timed, not the PCIe copies between chunks.
 //    Every Tob of every rep must equal FastBook's bit for bit (fallback flags included) and
 //    RefBook's on every side not flagged for the software fallback.
 // 4. Small-batch round trips (4 ops) show the PCIe + XRT cost of a host-driven kernel.
@@ -16,14 +18,17 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <vector>
+#include <zstd.h>
 #include "xrt/xrt_bo.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_kernel.h"
 
 constexpr int NSYM = 64, LEVELS = 8192;   // must match hls/ob.h
+constexpr size_t CHUNK = 8 << 20;         // ops per kernel call: 128 MB in, 128 MB out
 
 static double ms_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -38,12 +43,20 @@ int main(int argc, char **argv) {
     int reps = argc > 2 ? atoi(argv[2]) : 5;
     try {
         // ── Inputs ────────────────────────────────────────────────────────────
-        std::ifstream f("inputs/ops.bin", std::ios::binary | std::ios::ate);
-        if (!f) throw std::runtime_error("cannot open inputs/ops.bin");
-        size_t n_real = f.tellg() / sizeof(Op);
+        // A full NASDAQ day is 743 MB raw; zstd brings it under the 256 MiB upload cap.
+        bool zst = std::ifstream("inputs/ops.bin.zst").good();
+        std::ifstream f(zst ? "inputs/ops.bin.zst" : "inputs/ops.bin", std::ios::binary | std::ios::ate);
+        if (!f) throw std::runtime_error("cannot open inputs/ops.bin[.zst]");
+        std::vector<char> raw(f.tellg());
+        f.seekg(0); f.read(raw.data(), raw.size());
+        size_t bytes = zst ? ZSTD_getFrameContentSize(raw.data(), raw.size()) : raw.size();
+        if (bytes == ZSTD_CONTENTSIZE_UNKNOWN || bytes == ZSTD_CONTENTSIZE_ERROR) throw std::runtime_error("bad zstd frame");
+        size_t n_real = bytes / sizeof(Op);
         size_t n = (n_real + 3) / 4 * 4;                        // kernel takes 4 ops per beat
         std::vector<Op> ops(n, make_op(OP_NOP, 0, 0, 0, 0, 0));
-        f.seekg(0); f.read((char *)ops.data(), n_real * sizeof(Op));
+        if (!zst) memcpy(ops.data(), raw.data(), bytes);
+        else if (ZSTD_decompress(ops.data(), bytes, raw.data(), raw.size()) != bytes) throw std::runtime_error("zstd decompress failed");
+        std::vector<char>().swap(raw);
         g_base.assign(NSYM, 0);
         std::ifstream fs("inputs/syms.txt");
         int slot, loc; std::string t; uint32_t base; unsigned long long cnt;
@@ -66,9 +79,9 @@ int main(int argc, char **argv) {
         xrt::device dev(0);
         auto uuid = dev.load_xclbin(xclbin);
         xrt::kernel k(dev, uuid, "ob_kernel");
-        xrt::bo b_ops(dev, n * 16, k.group_id(0)), b_tobs(dev, n * 16, k.group_id(1)),
+        size_t cn = std::min(n, CHUNK);
+        xrt::bo b_ops(dev, cn * 16, k.group_id(0)), b_tobs(dev, cn * 16, k.group_id(1)),
                 b_base(dev, NSYM * 4, k.group_id(2)), b_stats(dev, 4 * 8, k.group_id(3));
-        b_ops.write(ops.data()); b_ops.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         b_base.write(g_base.data()); b_base.sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
         std::vector<double> run_ms;
@@ -77,11 +90,20 @@ int main(int argc, char **argv) {
         uint64_t st[4] = {}, flagged = 0;
         for (int r = 0; r < reps; r++) {
             k(b_ops, b_tobs, b_base, b_stats, 0, 1).wait();              // clear the book
-            auto t1 = std::chrono::steady_clock::now();
-            auto run = k(b_ops, b_tobs, b_base, b_stats, (int)n, 0);
-            run.wait();
-            run_ms.push_back(ms_since(t1));
-            b_tobs.sync(XCL_BO_SYNC_BO_FROM_DEVICE); b_tobs.read(got.data());
+            double ms = 0;
+            st[0] = st[1] = st[2] = 0;
+            for (size_t c = 0; c < n; c += cn) {
+                size_t m = std::min(cn, n - c);
+                b_ops.write(&ops[c], m * 16, 0); b_ops.sync(XCL_BO_SYNC_BO_TO_DEVICE, m * 16, 0);
+                auto t1 = std::chrono::steady_clock::now();
+                k(b_ops, b_tobs, b_base, b_stats, (int)m, 0).wait();
+                ms += ms_since(t1);
+                b_tobs.sync(XCL_BO_SYNC_BO_FROM_DEVICE, m * 16, 0); b_tobs.read(&got[c], m * 16, 0);
+                uint64_t cs[4];
+                b_stats.sync(XCL_BO_SYNC_BO_FROM_DEVICE); b_stats.read(cs);
+                for (int j = 0; j < 3; j++) st[j] += cs[j];
+            }
+            run_ms.push_back(ms);
             long m = 0;
             flagged = 0;
             for (size_t i = 0; i < n; i++)
@@ -90,7 +112,6 @@ int main(int argc, char **argv) {
                            expect[i].bid_px, expect[i].bid_qty, expect[i].ask_px, expect[i].ask_qty,
                            got[i].bid_px, got[i].bid_qty, got[i].ask_px, got[i].ask_qty);
             mism_total += m;
-            b_stats.sync(XCL_BO_SYNC_BO_FROM_DEVICE); b_stats.read(st);
             printf("FPGA rep %d: %.3f ms, %ld mismatches, %llu sides flagged\n", r, run_ms.back(), m,
                    (unsigned long long)flagged);
         }

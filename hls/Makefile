@@ -31,10 +31,10 @@ $(BUILD)/hw/ob.xclbin: $(XO) connectivity.cfg
 	    --save-temps $(CURDIR)/$(XO) -o ob.xclbin
 
 host: $(BUILD)/host
-$(BUILD)/host: ../host/host.cpp ../common/ops.h ../ref/ref_book.h ../ref/fast_book.h
+$(BUILD)/host: ../host/host.cpp ../common/ops.h ../ref/ref_book.h ../ref/fast_book.h ../ref/bench.h
 	mkdir -p $(BUILD)
 	$(ENV) g++ -std=c++17 -O3 -o $@ ../host/host.cpp -I"$$XILINX_XRT/include" -L"$$XILINX_XRT/lib" \
-	    -lxrt_coreutil -lpthread -Wl,--allow-shlib-undefined
+	    -lxrt_coreutil -lzstd -lpthread -Wl,--allow-shlib-undefined
 
 clean:
 	rm -rf $(BUILD) _x .Xil *.log *.jou
