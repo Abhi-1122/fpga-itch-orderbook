@@ -21,7 +21,7 @@
 
 class FastBook {
 public:
-    FastBook(int nsyms, int levels, const std::vector<uint32_t> &base, int log2_cap = 20)
+    FastBook(int nsyms, int levels, const std::vector<uint32_t> &base, int log2_cap = 19)
         : L_(levels), W_(levels / 64), base_(base),
           qty_((size_t)nsyms * 2 * levels), l0_((size_t)nsyms * 2 * W_), l1_((size_t)nsyms * 2 * ((W_ + 63) / 64)),
           n_better_(nsyms * 2), n_worse_(nsyms * 2), cap_(1u << log2_cap), keys_(cap_, 0), vals_(cap_) {}

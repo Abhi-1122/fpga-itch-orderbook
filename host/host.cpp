@@ -31,7 +31,7 @@ static double ms_since(std::chrono::steady_clock::time_point t0) {
 
 static std::vector<uint32_t> g_base;
 static RefBook make_ref() { return RefBook(NSYM); }
-static FastBook make_fast() { return FastBook(NSYM, LEVELS, g_base, 17); }
+static FastBook make_fast() { return FastBook(NSYM, LEVELS, g_base); }   // 2^19 slots, as many as the kernel
 
 int main(int argc, char **argv) {
     std::string xclbin = argc > 1 ? argv[1] : "design.xclbin";
