@@ -19,3 +19,13 @@ build/tb: hls/tb.cpp hls/ob_kernel.cpp hls/ob.h
 clean:
 	rm -f build/itch_conv build/stress_gen build/cpu_book build/tb
 .PHONY: all clean
+
+# Design studies (docs/DESIGN.md): hash table sizing and stall-vs-forward cost.
+studies: build/hash_study build/stall_study build/div100_check
+build/hash_study: tools/hash_study.cpp common/ops.h
+	@mkdir -p build; $(CXX) $(CXXFLAGS) $< -o $@
+build/stall_study: tools/stall_study.cpp common/ops.h
+	@mkdir -p build; $(CXX) $(CXXFLAGS) $< -o $@
+build/div100_check: tools/div100_check.cpp
+	@mkdir -p build; $(CXX) $(CXXFLAGS) $< -o $@
+.PHONY: studies
