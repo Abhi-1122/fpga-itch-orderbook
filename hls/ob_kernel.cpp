@@ -250,32 +250,40 @@ static void orders(hls::stream<ap_uint<128>> &in, const ap_uint<32> *bases, ap_u
 }
 
 // ── Stage 2: price ladder (shares per level) ──────────────────────────────────
-typedef ap_uint<SYM_BITS + 1 + LVL_BITS> laddr_t;   // {sym, side, idx}
+// Two 32-bit levels per 64-bit word: a URAM is 72 bits wide, so one level per entry would
+// waste over half of it (1M levels = 256 URAMs per copy instead of 128; the U50 has 544
+// in the user region).
+typedef ap_uint<SYM_BITS + LVL_BITS> paddr_t;       // {sym, side, idx / 2}: one pair word
+static ap_uint<32> half(ap_uint<64> p, bool hi) { return hi ? (ap_uint<32>)p(63, 32) : (ap_uint<32>)p(31, 0); }
 
 static void ladder(hls::stream<Delta> &in, int n, int clear, hls::stream<Level> &out) {
-    static ap_uint<32> qty[NSYM * 2 * L];
+    static ap_uint<64> qty[NSYM * L];
 #pragma HLS BIND_STORAGE variable=qty type=ram_2p impl=uram
-    static laddr_t hq_a[FW]; static ap_uint<32> hq_d[FW]; static bool hq_v[FW];
+    static paddr_t hq_a[FW]; static ap_uint<64> hq_d[FW]; static bool hq_v[FW];
 #pragma HLS ARRAY_PARTITION variable=hq_a type=complete
 #pragma HLS ARRAY_PARTITION variable=hq_d type=complete
 #pragma HLS ARRAY_PARTITION variable=hq_v type=complete
     if (clear) {
-        for (int i = 0; i < NSYM * 2 * L; i++) {
+        for (int i = 0; i < NSYM * L; i++) {
 #pragma HLS PIPELINE II=1
             qty[i] = 0;
         }
-        hist_clear<SYM_BITS + 1 + LVL_BITS, 32>(hq_v);
+        hist_clear<SYM_BITS + LVL_BITS, 64>(hq_v);
     }
     for (int i = 0; i < n; i++) {
 #pragma HLS PIPELINE II=1 style=frp
 #pragma HLS DEPENDENCE variable=qty type=inter dependent=false
         Delta d = in.read();
-        laddr_t a = (d.bk, d.idx);
-        ap_uint<32> q = fwd<SYM_BITS + 1 + LVL_BITS, 32>(hq_a, hq_d, hq_v, a, qty[a]);
-        ap_uint<32> nq = d.lv ? (ap_uint<32>)(q + d.dq) : q;
-        if (d.lv) qty[a] = nq;
-        push<SYM_BITS + 1 + LVL_BITS, 32>(hq_a, hq_d, hq_v, a, nq, d.lv);
-        Level v; v.bk = d.bk; v.idx = d.idx; v.q = nq; v.lv = d.lv; v.base = d.base; v.od = d.od; v.ob = d.ob;
+        paddr_t a = (d.bk, d.idx(LVL_BITS - 1, 1));
+        bool hi = d.idx[0];
+        ap_uint<64> p = fwd<SYM_BITS + LVL_BITS, 64>(hq_a, hq_d, hq_v, a, qty[a]);
+        ap_uint<32> nq = half(p, hi) + d.dq;
+        ap_uint<64> np = hi ? (ap_uint<64>)(nq, p(31, 0)) : (ap_uint<64>)(p(63, 32), nq);
+        if (!d.lv) np = p;
+        if (d.lv) qty[a] = np;
+        push<SYM_BITS + LVL_BITS, 64>(hq_a, hq_d, hq_v, a, np, d.lv);
+        Level v; v.bk = d.bk; v.idx = d.idx; v.q = half(np, hi); v.qp = np; v.lv = d.lv; v.base = d.base;
+        v.od = d.od; v.ob = d.ob;
         out.write(v);
     }
 }
@@ -306,7 +314,7 @@ static void l0_update(hls::stream<Level> &in, int n, int clear, hls::stream<Word
         ap_uint<64> nw = !v.lv ? w : v.q != 0 ? (ap_uint<64>)(w | bit) : (ap_uint<64>)(w & ~bit);
         if (v.lv) l0[wa] = nw;
         push<SYM_BITS + 1 + LVL_BITS - 6, 64>(h_a, h_d, h_v, wa, nw, v.lv);
-        Word r; r.bk = v.bk; r.idx = v.idx; r.q = v.q; r.lv = v.lv; r.base = v.base; r.od = v.od; r.ob = v.ob;
+        Word r; r.bk = v.bk; r.idx = v.idx; r.qp = v.qp; r.lv = v.lv; r.base = v.base; r.od = v.od; r.ob = v.ob;
         r.w = nw;
         out.write(r);
     }
@@ -348,7 +356,7 @@ static void l1_update(hls::stream<Word> &in, int n, int clear, hls::stream<Top> 
         l1_t ne = (nw, nb, t);
         if (wr) l1[v.bk] = ne;
         push<SYM_BITS + 1, W + 32>(h_a, h_d, h_v, v.bk, ne, wr);
-        Top r; r.bk = v.bk; r.idx = v.idx; r.q = v.q; r.lv = v.lv; r.base = v.base; r.w = v.w;
+        Top r; r.bk = v.bk; r.idx = v.idx; r.qp = v.qp; r.lv = v.lv; r.base = v.base; r.w = v.w;
         r.any = t != 0;
         r.wb = W - 1 - t.countLeadingZeros();
         r.flag = nb != 0 || (t == 0 && nw != 0);
@@ -382,23 +390,23 @@ static void best_read(hls::stream<Top> &in, int n, int clear, hls::stream<Best> 
         push<SYM_BITS + 1 + LVL_BITS - 6, 64>(h_a, h_d, h_v, wa, v.w, v.lv);   // own write included below
         waddr_t ra = (v.bk, v.wb);
         ap_uint<64> bw = fwd<SYM_BITS + 1 + LVL_BITS - 6, 64>(h_a, h_d, h_v, ra, l0b[ra]);
-        Best r; r.bk = v.bk; r.idx = v.idx; r.q = v.q; r.lv = v.lv; r.base = v.base; r.any = v.any; r.flag = v.flag;
+        Best r; r.bk = v.bk; r.idx = v.idx; r.qp = v.qp; r.lv = v.lv; r.base = v.base; r.any = v.any; r.flag = v.flag;
         r.best = (v.wb, (ap_uint<6>)(63 - bw.countLeadingZeros()));
         out.write(r);
     }
 }
 
 // ── Stage 6: best quantity + both sides -> Tob ────────────────────────────────
-// shadow is a second copy of the ladder quantities (written from stage 2's results) so
+// shadow is a second copy of the ladder pair words (written from stage 2's results) so
 // the best level's quantity can be read at a different address than the one updated.
 // tobt keeps each side's latest {any, best idx, qty}; the untouched side is read from it.
 typedef ap_uint<2 + LVL_BITS + 32> side_t;          // {flag, any, idx, qty}
 
 static void assemble(hls::stream<Best> &in, int n, int clear, hls::stream<ap_uint<128>> &out) {
-    static ap_uint<32> shadow[NSYM * 2 * L];
+    static ap_uint<64> shadow[NSYM * L];
 #pragma HLS BIND_STORAGE variable=shadow type=ram_2p impl=uram
     static side_t tobt[NSYM * 2];
-    static laddr_t hs_a[FW]; static ap_uint<32> hs_d[FW]; static bool hs_v[FW];
+    static paddr_t hs_a[FW]; static ap_uint<64> hs_d[FW]; static bool hs_v[FW];
     static book_t ht_a[FW]; static side_t ht_d[FW]; static bool ht_v[FW];
 #pragma HLS ARRAY_PARTITION variable=hs_a type=complete
 #pragma HLS ARRAY_PARTITION variable=hs_d type=complete
@@ -407,12 +415,12 @@ static void assemble(hls::stream<Best> &in, int n, int clear, hls::stream<ap_uin
 #pragma HLS ARRAY_PARTITION variable=ht_d type=complete
 #pragma HLS ARRAY_PARTITION variable=ht_v type=complete
     if (clear) {
-        for (int i = 0; i < NSYM * 2 * L; i++) {
+        for (int i = 0; i < NSYM * L; i++) {
 #pragma HLS PIPELINE II=1
             shadow[i] = 0;
             if (i < NSYM * 2) tobt[i] = 0;
         }
-        hist_clear<SYM_BITS + 1 + LVL_BITS, 32>(hs_v);
+        hist_clear<SYM_BITS + LVL_BITS, 64>(hs_v);
         hist_clear<SYM_BITS + 1, 2 + LVL_BITS + 32>(ht_v);
     }
     for (int i = 0; i < n; i++) {
@@ -422,11 +430,11 @@ static void assemble(hls::stream<Best> &in, int n, int clear, hls::stream<ap_uin
 #pragma HLS DEPENDENCE variable=tobt type=inter dependent=false
 #pragma HLS DEPENDENCE variable=tobt type=intra dependent=false
         Best v = in.read();
-        laddr_t sa = (v.bk, v.idx);
-        if (v.lv) shadow[sa] = v.q;
-        push<SYM_BITS + 1 + LVL_BITS, 32>(hs_a, hs_d, hs_v, sa, v.q, v.lv);
-        laddr_t ba = (v.bk, v.best);
-        ap_uint<32> bq = fwd<SYM_BITS + 1 + LVL_BITS, 32>(hs_a, hs_d, hs_v, ba, shadow[ba]);
+        paddr_t sa = (v.bk, v.idx(LVL_BITS - 1, 1));
+        if (v.lv) shadow[sa] = v.qp;
+        push<SYM_BITS + LVL_BITS, 64>(hs_a, hs_d, hs_v, sa, v.qp, v.lv);
+        paddr_t ba = (v.bk, v.best(LVL_BITS - 1, 1));
+        ap_uint<32> bq = half(fwd<SYM_BITS + LVL_BITS, 64>(hs_a, hs_d, hs_v, ba, shadow[ba]), v.best[0]);
 
         side_t cur = (ap_uint<1>(v.flag), ap_uint<1>(v.any), v.best, bq);
         tobt[v.bk] = cur;

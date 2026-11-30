@@ -29,18 +29,18 @@ struct Delta {        // orders -> ladder: change level idx of book bk by dq
     ap_int<2> od;     // change in live out-of-window orders of bk (+1 add, -1 gone, 0)
     bool ob;          // ... of the "better" class (else "worse")
 };
-struct Level {        // ladder -> l0_update: level idx now holds q shares
-    book_t bk; idx_t idx; ap_uint<32> q; bool lv; ap_uint<32> base; ap_int<2> od; bool ob;
+struct Level {        // ladder -> l0_update: level idx now holds q shares; qp: its 2-level pair word
+    book_t bk; idx_t idx; ap_uint<32> q; ap_uint<64> qp; bool lv; ap_uint<32> base; ap_int<2> od; bool ob;
 };
 struct Word {         // l0_update -> l1_update: plus the new L0 word holding idx
-    book_t bk; idx_t idx; ap_uint<32> q; bool lv; ap_uint<32> base; ap_int<2> od; bool ob; ap_uint<64> w;
+    book_t bk; idx_t idx; ap_uint<64> qp; bool lv; ap_uint<32> base; ap_int<2> od; bool ob; ap_uint<64> w;
 };
 struct Top {          // l1_update -> best_read: plus which L0 word holds the best level
-    book_t bk; idx_t idx; ap_uint<32> q; bool lv; ap_uint<32> base; ap_uint<64> w;
+    book_t bk; idx_t idx; ap_uint<64> qp; bool lv; ap_uint<32> base; ap_uint<64> w;
     bool any; word_t wb; bool flag;   // flag: this side needs the software fallback
 };
 struct Best {         // best_read -> assemble: plus the best level itself
-    book_t bk; idx_t idx; ap_uint<32> q; bool lv; ap_uint<32> base;
+    book_t bk; idx_t idx; ap_uint<64> qp; bool lv; ap_uint<32> base;
     bool any; idx_t best; bool flag;
 };
 

@@ -60,6 +60,11 @@ the chosen symbols. It keeps no book state; all book logic runs on the FPGA.
   centred on the symbol's median quote.
 - **Asks are stored mirrored** (index `L−1−i`), so on both sides the best level is the
   highest non-empty index, and the same search hardware serves bids and asks.
+- **Two levels per 64-bit word.** A URAM is 4K × 72 bits. One 32-bit level per entry wastes
+  over half of each URAM: the ladder and its shadow copy took 256 URAMs each, and the first
+  bitstream link failed placement at 608 URAMs against 544 in the U50's user region. Packed in
+  pairs they take 128 each (352 total). The stage reads the pair, updates one half, and sends
+  the whole new pair downstream, so the shadow copy is still a plain write.
 
 ### l0_update, l1_update, best_read: finding the best level in O(1)
 - **L0:** one bit per level (is it non-empty?), 128 words of 64 bits per side.
