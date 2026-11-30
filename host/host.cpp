@@ -2,10 +2,11 @@
 //
 //   ./host [design.xclbin] [reps]       inputs/ops.bin, inputs/syms.txt
 //
-// 1. RefBook (CPU) replays the day -> expected Tob for every op.
+// 1. RefBook (plain std::map) and FastBook (CPU model of the kernel's algorithm) replay the day.
 // 2. CPU baselines on this machine: RefBook and FastBook throughput + per-op latency.
 // 3. FPGA: ops copied to HBM once; per rep: clear, then a timed run of the whole day.
-//    Every Tob of every rep is compared with RefBook's.
+//    Every Tob of every rep must equal FastBook's bit for bit (fallback flags included) and
+//    RefBook's on every side not flagged for the software fallback.
 // 4. Small-batch round trips (4 ops) show the PCIe + XRT cost of a host-driven kernel.
 // Writes metrics.txt and prints one RESULT line.
 #include "../common/ops.h"
@@ -48,11 +49,12 @@ int main(int argc, char **argv) {
         int slot, loc; std::string t; uint32_t base; unsigned long long cnt;
         while (fs >> slot >> t >> loc >> base >> cnt) g_base[slot] = base;
 
-        // ── Expected output (RefBook) ─────────────────────────────────────────
+        // ── Expected output ───────────────────────────────────────────────────
         auto t0 = std::chrono::steady_clock::now();
-        std::vector<Tob> expect(n);
-        { RefBook ref(NSYM); for (size_t i = 0; i < n; i++) expect[i] = ref.apply(ops[i]); }
-        printf("RefBook reference: %zu ops in %.1f ms\n", n, ms_since(t0));
+        std::vector<Tob> expect(n), fexp(n);
+        { RefBook ref = make_ref(); for (size_t i = 0; i < n; i++) expect[i] = ref.apply(ops[i]); }
+        { FastBook fb = make_fast(); for (size_t i = 0; i < n; i++) fexp[i] = fb.apply(ops[i]); }
+        printf("CPU expected output: %zu ops in %.1f ms\n", n, ms_since(t0));
 
         // ── CPU baselines on this machine ─────────────────────────────────────
         double tpn = tsc_per_ns();
@@ -72,7 +74,7 @@ int main(int argc, char **argv) {
         std::vector<double> run_ms;
         std::vector<Tob> got(n);
         long mism_total = 0;
-        uint64_t st[4] = {};
+        uint64_t st[4] = {}, flagged = 0;
         for (int r = 0; r < reps; r++) {
             k(b_ops, b_tobs, b_base, b_stats, 0, 1).wait();              // clear the book
             auto t1 = std::chrono::steady_clock::now();
@@ -81,14 +83,16 @@ int main(int argc, char **argv) {
             run_ms.push_back(ms_since(t1));
             b_tobs.sync(XCL_BO_SYNC_BO_FROM_DEVICE); b_tobs.read(got.data());
             long m = 0;
+            flagged = 0;
             for (size_t i = 0; i < n; i++)
-                if (got[i] != expect[i] && m++ < 5)
+                if (!(got[i] == fexp[i] && tob_exact_where_unflagged(got[i], expect[i], &flagged)) && m++ < 5)
                     printf("rep %d mismatch op %zu: expected %u x %u / %u x %u, got %u x %u / %u x %u\n", r, i,
                            expect[i].bid_px, expect[i].bid_qty, expect[i].ask_px, expect[i].ask_qty,
                            got[i].bid_px, got[i].bid_qty, got[i].ask_px, got[i].ask_qty);
             mism_total += m;
             b_stats.sync(XCL_BO_SYNC_BO_FROM_DEVICE); b_stats.read(st);
-            printf("FPGA rep %d: %.3f ms, %ld mismatches\n", r, run_ms.back(), m);
+            printf("FPGA rep %d: %.3f ms, %ld mismatches, %llu sides flagged\n", r, run_ms.back(), m,
+                   (unsigned long long)flagged);
         }
         std::sort(run_ms.begin(), run_ms.end());
         double med = run_ms[run_ms.size() / 2];
@@ -106,7 +110,7 @@ int main(int argc, char **argv) {
 
         // ── Report ────────────────────────────────────────────────────────────
         std::ofstream m("metrics.txt");
-        m << "ops " << n << "\nreps " << reps << "\nmismatches " << mism_total
+        m << "ops " << n << "\nreps " << reps << "\nmismatches " << mism_total << "\nsides_flagged " << flagged
           << "\nfpga_ms_median " << med << "\nfpga_ms_min " << run_ms.front()
           << "\nfpga_mops " << n / med / 1e3 << "\nfpga_ns_per_op " << med * 1e6 / n
           << "\nhash_overflows " << st[0] << "\nadds_outside_window " << st[1] << "\nunknown_refs " << st[2]
