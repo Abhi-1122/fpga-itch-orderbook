@@ -1,7 +1,7 @@
 // Testbench: run ob_kernel on <dir>/ops.bin and compare every Tob with <dir>/tob_ref.bin
 // (RefBook output from `cpu_book check`).
 //
-//   tb <dir> [max_ops] [clear_test]
+//   tb <dir> [max_ops] [clear_test]      (relative <dir> is taken under $OB_DATA)
 //
 // csim: full ITCH day + stress set. cosim: a prefix (max_ops) of each; the static
 // arrays start at zero in RTL too, so cosim skips the clear call (1M cycles).
@@ -21,7 +21,8 @@ static std::vector<char> slurp(const std::string &p) {
 }
 
 int main(int argc, char **argv) {
-    std::string dir = argc > 1 ? argv[1] : "data/stress";
+    std::string dir = argc > 1 ? argv[1] : "stress";
+    if (dir[0] != '/' && getenv("OB_DATA")) dir = std::string(getenv("OB_DATA")) + "/" + dir;
     long max_ops = argc > 2 ? atol(argv[2]) : -1;
     bool clear_test = argc > 3 && atoi(argv[3]);
 

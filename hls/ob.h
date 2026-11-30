@@ -6,33 +6,40 @@
 // ── Sizing ────────────────────────────────────────────────────────────────────
 constexpr int SYM_BITS = 6;                    // 64 symbols
 constexpr int LVL_BITS = 13;                   // 8192 levels per side ($81.92 of $0.01 ticks)
-constexpr int NB_BITS  = 14;                   // 16384 hash buckets x 4 ways = 65536 live orders
+constexpr int NB_BITS  = 15;                   // 2 tables x 32768 buckets x 4 ways = 262144 live orders
 constexpr int NSYM = 1 << SYM_BITS, L = 1 << LVL_BITS, NB = 1 << NB_BITS;
 constexpr int W = L / 64;                      // L0 bitmap words per side; L1 is W bits
 constexpr int WAYS = 4;
-constexpr int FW = 8;                          // forwarding history depth (>= read-to-write distance)
+constexpr int FW = 6;                          // forwarding history depth (>= read-to-write distance)
 constexpr unsigned TICK = 100;                 // $0.01 in ITCH Price(4) units
+constexpr unsigned long long HK1 = 0x9E3779B97F4Bull, HK2 = 0xC2B2AE3D27D5ull;   // odd 48-bit hash multipliers
 
 typedef ap_uint<SYM_BITS + 1> book_t;          // {sym, side}: one side of one symbol's book
 typedef ap_uint<LVL_BITS> idx_t;
+typedef ap_uint<LVL_BITS - 6> word_t;          // L0 word index within one side
 
 // ── Tokens between stages ─────────────────────────────────────────────────────
-// orders -> ladder: change one price level by dq
-struct Delta {
+// Every stage passes the fields later stages need; one token per op all the way down.
+struct Delta {        // orders -> ladder: change level idx of book bk by dq
     book_t bk;        // book whose top of book is reported (op's symbol, touched side)
     idx_t idx;        // ladder index (asks mirrored: best is the highest index on both sides)
     ap_int<33> dq;    // signed share change
     bool lv;          // true if a ladder level changes
     ap_uint<32> base; // price of level 0 for this symbol, carried along for the final price
 };
-// ladder -> bitmap: level idx now holds q shares
-struct Level {
+struct Level {        // ladder -> l0_update: level idx now holds q shares
     book_t bk; idx_t idx; ap_uint<32> q; bool lv; ap_uint<32> base;
 };
-// bitmap -> assemble: plus the best level of the touched side
-struct Best {
+struct Word {         // l0_update -> l1_update: plus the new L0 word holding idx
+    book_t bk; idx_t idx; ap_uint<32> q; bool lv; ap_uint<32> base; ap_uint<64> w;
+};
+struct Top {          // l1_update -> best_read: plus which L0 word holds the best level
+    book_t bk; idx_t idx; ap_uint<32> q; bool lv; ap_uint<32> base; ap_uint<64> w;
+    bool any; word_t wb;
+};
+struct Best {         // best_read -> assemble: plus the best level itself
     book_t bk; idx_t idx; ap_uint<32> q; bool lv; ap_uint<32> base;
-    idx_t best; bool any;
+    bool any; idx_t best;
 };
 
 extern "C" void ob_kernel(const ap_uint<512> *ops, ap_uint<512> *tobs, const ap_uint<32> *bases,
