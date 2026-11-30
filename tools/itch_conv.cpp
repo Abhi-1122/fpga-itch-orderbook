@@ -109,7 +109,10 @@ static int cmd_ops(const char *stats_path, int nsyms, uint32_t levels, const std
         slot[rows[i].locate] = i;
         // Centre the ladder on the median quote; base is a multiple of TICK.
         int64_t base = (int64_t)rows[i].p50 / TICK * TICK - (int64_t)levels / 2 * TICK;
-        if (base < 0) base = 0;
+        // At least $1.00: sub-penny prices are only legal below $1 (SEC Rule 612), so the
+        // window never holds an off-tick price, and sub-dollar stubs ($0.0001 bids) fall
+        // below it as "worse" instead of inside it off-tick ("better": flagged all day).
+        if (base < 100 * TICK) base = 100 * TICK;
         rows[i].p1 = (uint32_t)base;   // reuse field as base
     }
     FILE *fo = fopen((out + "/ops.bin").c_str(), "wb"), *ft = fopen((out + "/ts.bin").c_str(), "wb");
