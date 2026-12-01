@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="312" viewBox="0 0 780 312" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<rect width="780" height="312" fill="#0d1117"/>
+<text x="16" y="28" font-size="17" font-weight="600" fill="#efefef">Order book throughput, full NASDAQ day (46.5 M events)</text>
+<text x="16" y="50" font-size="13" fill="#9c9c9c">Million events per second. CPU books run on one core. All outputs checked: 0 mismatches.</text>
+<line x1="300.0" y1="70" x2="300.0" y2="268" stroke="#30363d" stroke-width="1"/>
+<text x="300.0" y="286" font-size="12" fill="#9c9c9c" text-anchor="middle">0</text>
+<line x1="367.3" y1="70" x2="367.3" y2="268" stroke="#30363d" stroke-width="1"/>
+<text x="367.3" y="286" font-size="12" fill="#9c9c9c" text-anchor="middle">50</text>
+<line x1="434.6" y1="70" x2="434.6" y2="268" stroke="#30363d" stroke-width="1"/>
+<text x="434.6" y="286" font-size="12" fill="#9c9c9c" text-anchor="middle">100</text>
+<line x1="501.9" y1="70" x2="501.9" y2="268" stroke="#30363d" stroke-width="1"/>
+<text x="501.9" y="286" font-size="12" fill="#9c9c9c" text-anchor="middle">150</text>
+<line x1="569.2" y1="70" x2="569.2" y2="268" stroke="#30363d" stroke-width="1"/>
+<text x="569.2" y="286" font-size="12" fill="#9c9c9c" text-anchor="middle">200</text>
+<line x1="636.5" y1="70" x2="636.5" y2="268" stroke="#30363d" stroke-width="1"/>
+<text x="636.5" y="286" font-size="12" fill="#9c9c9c" text-anchor="middle">250</text>
+<path d="M300,78 H643.4 Q647.4,78 647.4,82 V98 Q647.4,102 643.4,102 H300 Z" fill="#338ced"/>
+<text x="290" y="95" font-size="13" fill="#efefef" text-anchor="end" font-weight="600">FPGA, Alveo U50 at 262.6 MHz</text>
+<text x="655.4" y="95" font-size="13" fill="#efefef" font-weight="600">258.1</text>
+<path d="M300,116 H343.0 Q347.0,116 347.0,120 V136 Q347.0,140 343.0,140 H300 Z" fill="#6e6e6e"/>
+<text x="290" y="133" font-size="13" fill="#efefef" text-anchor="end">FastBook, laptop i7-12650H core</text>
+<text x="355.0" y="133" font-size="13" fill="#efefef">34.9</text>
+<path d="M300,154 H321.0 Q325.0,154 325.0,158 V174 Q325.0,178 321.0,178 H300 Z" fill="#6e6e6e"/>
+<text x="290" y="171" font-size="13" fill="#efefef" text-anchor="end">FastBook, server Xeon E5-2640 v4 core</text>
+<text x="333.0" y="171" font-size="13" fill="#efefef">18.6</text>
+<path d="M300,192 H311.9 Q315.9,192 315.9,196 V212 Q315.9,216 311.9,216 H300 Z" fill="#6e6e6e"/>
+<text x="290" y="209" font-size="13" fill="#efefef" text-anchor="end">RefBook (std::map), laptop core</text>
+<text x="323.9" y="209" font-size="13" fill="#efefef">11.8</text>
+<path d="M300,230 H303.6 Q307.1,230 307.1,233.56730769230768 V250.43269230769232 Q307.1,254 303.6,254 H300 Z" fill="#6e6e6e"/>
+<text x="290" y="247" font-size="13" fill="#efefef" text-anchor="end">RefBook (std::map), server core</text>
+<text x="315.1" y="247" font-size="13" fill="#efefef">5.3</text>
+</svg>
